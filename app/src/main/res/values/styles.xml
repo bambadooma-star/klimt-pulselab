@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="PulseLabTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#06080D</item>
+        <item name="android:statusBarColor">#06080D</item>
+        <item name="android:navigationBarColor">#06080D</item>
+        <item name="android:colorPrimary">#18D48F</item>
+        <item name="android:colorAccent">#FF4D6D</item>
+        <item name="android:textColor">#EEF2F7</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

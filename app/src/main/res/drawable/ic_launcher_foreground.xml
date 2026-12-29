@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle soft heart fill -->
+    <path
+        android:fillColor="#22FF4D6D"
+        android:pathData="M54,78 C54,78 27,61.5 27,43.5 C27,34.5 34,28 42.5,28 C48,28 52,31.2 54,35 C56,31.2 60,28 65.5,28 C74,28 81,34.5 81,43.5 C81,61.5 54,78 54,78 Z" />
+    <!-- Crisp heart outline -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,78 C54,78 27,61.5 27,43.5 C27,34.5 34,28 42.5,28 C48,28 52,31.2 54,35 C56,31.2 60,28 65.5,28 C74,28 81,34.5 81,43.5 C81,61.5 54,78 54,78 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FF4D6D"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round" />
+    <!-- PPG/ECG pulse waveform cutting cleanly through the heart -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,54 L39,54 L43.5,47.5 L48.5,61 L54.5,39 L60.5,58.5 L65,51 L69.5,54 L84,54"
+        android:strokeWidth="3.1"
+        android:strokeColor="#18D48F"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round" />
+    <!-- Tiny luminous peak dot -->
+    <path
+        android:fillColor="#EEFFF9"
+        android:pathData="M54.5,36.5 A2.5,2.5 0 1,1 54.49,36.5 Z" />
+</vector>
