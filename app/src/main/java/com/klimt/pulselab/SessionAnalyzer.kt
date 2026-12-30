@@ -84,26 +84,29 @@ object SessionAnalyzer {
 
         val consistency: ConsistencyLevel
         val reason: String
+        val piInRange = avgPi in 0.20f..8.5f
         when {
-            n >= 45 && cleanSec >= 8f && avgSnr >= 5.2f && spread <= 10.5f && std <= 4.5f -> {
+            n >= 45 && cleanSec >= 10f && avgSnr >= 7.2f && piInRange && spread <= 10.0f && std <= 4.2f -> {
                 consistency = ConsistencyLevel.CONSISTENT
-                reason = "עקביות גבוהה · פיזור ${fmt1(spread)} BPM · SD ±${fmt1(std)}"
+                reason = "דיוק גבוה · פיזור ${fmt1(spread)} BPM · SNR ${fmt1(avgSnr)} dB"
             }
-            n >= 28 && avgSnr >= 3.8f && spread <= 16.5f && std <= 7.2f -> {
+            n >= 28 && avgSnr >= 5.5f && avgPi <= 9.5f && spread <= 15.5f && std <= 6.8f -> {
                 consistency = ConsistencyLevel.PARTIAL
                 reason = when {
-                    spread > 10.5f -> "פיזור בינוני (${fmt1(spread)} BPM) — מומלץ למדוד שוב לדיוק מרבי"
-                    avgSnr < 5.2f -> "איכות אות בינונית (SNR ${fmt1(avgSnr)} dB)"
+                    avgSnr < 7.2f -> "איכות אות בינונית (SNR ${fmt1(avgSnr)} dB) — מומלץ למדוד שוב"
+                    avgPi > 8.5f -> "רעש תנועה בינוני (PI ${fmt1(avgPi)}%)"
+                    spread > 10.0f -> "פיזור בינוני (${fmt1(spread)} BPM) — מומלץ למדוד שוב לדיוק מרבי"
                     else -> "מעט קצר — מומלץ סשן מלא"
                 }
             }
             else -> {
                 consistency = ConsistencyLevel.INCONSISTENT
                 reason = when {
-                    avgSnr < 3.8f -> "איכות אות נמוכה מדי (SNR ${fmt1(avgSnr)} dB)"
-                    spread > 16.5f -> "הדופק השתנה יותר מדי (${fmt1(spread)} BPM) — מדוד במנוחה ללא תזוזה"
-                    std > 7.2f -> "סטיית תקן גבוהה (±${fmt1(std)} BPM)"
-                    else -> "לא מספיק דוגמאות יציבות (${n})"
+                    avgSnr < 5.5f -> "איכות אות חלשה מדי (SNR ${fmt1(avgSnr)} dB) — נפסל לדיוק"
+                    avgPi > 9.5f -> "רעש תנועה גבוה מדי (PI ${fmt1(avgPi)}%) — החזק אצבע יציב"
+                    spread > 15.5f -> "הדופק השתנה יותר מדי (${fmt1(spread)} BPM) — מדוד במנוחה ללא תזוזה"
+                    std > 6.8f -> "סטיית תקן גבוהה (±${fmt1(std)} BPM)"
+                    else -> "לא מספיק דוגמאות נקיות (${n})"
                 }
             }
         }

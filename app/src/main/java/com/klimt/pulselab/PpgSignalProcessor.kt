@@ -29,7 +29,13 @@ class PpgSignalProcessor {
         const val MIN_HR_HZ = 0.78 // ~47 BPM — cuts slow finger-pressure drift near 40 BPM
         const val MAX_HR_HZ = 3.35 // ~201 BPM
         const val MAX_BUFFER_FRAMES = 900
-        const val GOOD_SNR_DB = 4.5f
+        const val GOOD_SNR_DB = 6.0f
+        const val STRICT_MIN_P2R_DB = 3.5f
+        const val STRICT_MIN_RED = 40f
+        const val STRICT_MAX_CLIP_PCT = 2.0f
+        const val STRICT_MIN_PI = 0.20f
+        const val STRICT_MAX_PI = 8.5f
+        const val STRICT_MAX_DC_VAR_PCT = 45.0f
         const val TARGET_HOLD_SEC = 10.0
     }
 
@@ -59,6 +65,8 @@ class PpgSignalProcessor {
     private var lastAnalyzeTsNs: Long = 0L
     private var lockChimeFired: Boolean = false
     private var absentFrames: Int = 0
+    private var lastExpNs: Long = 0L
+    private var lastIsoVal: Int = 0
 
     init {
         val binHz = RESAMPLE_HZ / FFT_SIZE
@@ -85,6 +93,8 @@ class PpgSignalProcessor {
         lastAnalyzeTsNs = 0L
         lockChimeFired = false
         absentFrames = 0
+        lastExpNs = 0L
+        lastIsoVal = 0
     }
 
     @Synchronized
@@ -99,10 +109,28 @@ class PpgSignalProcessor {
                 lastGoodBpmTsNs = 0L
                 steadyAccumSec = 0.0
                 lockChimeFired = false
+                lastExpNs = 0L
+                lastIsoVal = 0
             }
             return frame.r.toDouble()
         }
         absentFrames = 0
+
+        // Reset stale buffer if manual exposure/ISO stepped sharply mid-capture (prevents FFT step artifact)
+        if (frame.manualLocked && frame.exposureNs > 0L && frame.iso > 0) {
+            val expChanged = lastExpNs > 0L && abs(frame.exposureNs - lastExpNs).toDouble() / lastExpNs > 0.12
+            val isoChanged = lastIsoVal > 0 && abs(frame.iso - lastIsoVal).toDouble() / lastIsoVal > 0.12
+            if (expChanged || isoChanged) {
+                head = 0
+                count = 0
+                smoothedBpm = null
+                lastGoodBpmTsNs = 0L
+                steadyAccumSec = 0.0
+                lockChimeFired = false
+            }
+            lastExpNs = frame.exposureNs
+            lastIsoVal = frame.iso
+        }
 
         tsRing[head] = frame.timestampNs
         rRing[head] = frame.r.toDouble()
@@ -135,7 +163,10 @@ class PpgSignalProcessor {
         val rmssdMs: Float?,
         val rrCv: Double,
         val snrDb: Float,
+        val p2rDb: Float,
         val piPct: Float,
+        val driftRatio: Float,
+        val dcVarPct: Float,
         val acRms: Double,
         val specMag: FloatArray
     )
@@ -282,9 +313,15 @@ class PpgSignalProcessor {
         val hasEnoughData = eval.uniLen >= MIN_SAMPLES_FOR_BPM
         val fftBpmVal = eval.fftBpm
         val rrAgree = eval.rrBpm != null && fftBpmVal != null && abs(fftBpmVal - eval.rrBpm) < 9f
-        val isGood = !isCalibrating && hasEnoughData && fftBpmVal != null && (
-            eval.snrDb >= GOOD_SNR_DB || (eval.snrDb >= 3.2f && rrAgree && eval.rrCv < 0.16)
-        )
+        val brightEnough = latest.r >= STRICT_MIN_RED && latest.clipPct < STRICT_MAX_CLIP_PCT
+        val ambientLeak = latest.g > 28f && (latest.r / max(1f, latest.g)) < 2.6f
+        val piSane = eval.piPct in STRICT_MIN_PI..STRICT_MAX_PI
+        val dcStable = eval.dcVarPct <= STRICT_MAX_DC_VAR_PCT
+        val expStable = !manualModeEnabled || latest.manualLocked
+        val snrOk = (eval.snrDb >= GOOD_SNR_DB && eval.p2rDb >= STRICT_MIN_P2R_DB) ||
+            (eval.snrDb >= 5.0f && eval.p2rDb >= 3.0f && rrAgree && eval.rrCv < 0.18)
+        val isGood = !isCalibrating && expStable && hasEnoughData && fftBpmVal != null &&
+            brightEnough && !ambientLeak && piSane && dcStable && snrOk
 
         // Update waveform display scale ONCE for the selected winning channel (avoids AUTO amplitude jumping)
         val targetWaveScale = max(0.10, eval.acRms * 2.5)
@@ -341,37 +378,58 @@ class PpgSignalProcessor {
             true
         } else false
 
-        val qualityPct = (((eval.snrDb + 1f) / 11f) * 100f).toInt().coerceIn(0, 100)
+        // Consistent percentage scale matching v7.3 (SNR 5 dB ≈ 50%, 8 dB ≈ 75%, 10 dB ≈ 92%, 11+ ≈ 100%)
+        val qualityPct = (((eval.snrDb + 1f) / 12f) * 100f).toInt().coerceIn(0, 100)
 
         val state: SignalState
         val detail: String
         when {
-            isCalibrating -> {
+            isCalibrating || !expStable -> {
                 state = SignalState.CALIBRATING
-                detail = "מכייל בהירות אוטומטית — השאר אצבע יציבה"
+                detail = "מתאים בהירות — השאר את האצבע ללא תזוזה"
+            }
+            !brightEnough -> {
+                state = SignalState.POOR_SIGNAL
+                detail = if (latest.clipPct >= STRICT_MAX_CLIP_PCT) {
+                    "אור חזק מדי — הרפה מעט את הלחיצה"
+                } else {
+                    "העדשה לא מכוסה מספיק — הזז את האצבע למרכז הפלאש (מומלצת L3)"
+                }
+            }
+            ambientLeak -> {
+                state = SignalState.POOR_SIGNAL
+                detail = "חודר אור מהצד — כסה את העדשה והפלאש לחלוטין עם האצבע"
             }
             !hasEnoughData -> {
                 state = SignalState.CALIBRATING
-                detail = "מייצב חלון מדידה (${String.format("%.1f", spanSec)}/3.0 שנ׳)"
+                detail = "מייצב את הקריאה (${String.format("%.1f", spanSec)}/3.0 שנ׳) — אל תזוז"
             }
             progress >= 1f && isGood -> {
                 state = SignalState.LOCKED_GOOD
-                detail = "נעול ויציב · איכות ${qualityPct}%"
+                detail = "אות יציב ונקי · איכות ${qualityPct}%"
             }
             isGood -> {
                 state = SignalState.MEASURING
                 val rem = max(1, (TARGET_HOLD_SEC - steadyAccumSec).toInt() + 1)
-                detail = "מודד... החזק יציב עוד כ-${rem} שנ׳"
+                detail = "מעולה! אל תזוז — עוד כ-${rem} שנ׳"
             }
             bpmStale -> {
                 state = SignalState.MEASURING
-                detail = "תזוזה קלה — ממשיך למדוד..."
+                detail = "תזוזה קלה — שמור על לחץ אחיד ועדין"
             }
             else -> {
                 state = SignalState.POOR_SIGNAL
                 detail = when {
-                    eval.piPct < 0.2f -> "אות חלש — הרפה מעט לחיצה או נסה עדשה אחרת"
-                    else -> "אל תזוז — ממתין לאות נקי (SNR ${String.format("%.1f", eval.snrDb)} dB)"
+                    !dcStable ->
+                        "האצבע זזה — הנח אותה בעדינות בלי ללחוץ חזק"
+                    eval.piPct > STRICT_MAX_PI ->
+                        "זוהתה תנועה — הנח את היד על שולחן/משטח ואל תזוז"
+                    eval.piPct < STRICT_MIN_PI ->
+                        "דופק חלש בכרית האצבע — הרפה מעט לחיצה או חמם את האצבע"
+                    eval.p2rDb < STRICT_MIN_P2R_DB ->
+                        "האות עדיין מעורבב — נסה כרית אצבע אחרת עם לחיצה קלה וקבועה"
+                    else ->
+                        "ממתין לאות ברור יותר — שמור על לחץ עדין ללא תזוזה"
                 }
             }
         }
@@ -386,8 +444,12 @@ class PpgSignalProcessor {
             fftBpm = eval.fftBpm,
             rrBpm = eval.rrBpm,
             snrDb = eval.snrDb,
+            p2rDb = eval.p2rDb,
             qualityPct = qualityPct,
             piPct = eval.piPct,
+            driftRatio = eval.driftRatio,
+            dcVarPct = eval.dcVarPct,
+            isStrictClean = isGood && !bpmStale,
             stabilityProgress = progress,
             rmssdMs = if (isGood && eval.rrCv < 0.20) eval.rmssdMs else null,
             lastRrMs = if (isGood) eval.lastRrMs else null,
@@ -453,14 +515,25 @@ class PpgSignalProcessor {
         val dcMean = uni.average()
         val inverted = DoubleArray(uniLen) { -(uni[it] - dcMean) }
 
-        val maHalf = max(3, (0.45 * RESAMPLE_HZ).toInt())
-        val prefix = DoubleArray(uniLen + 1)
-        for (i in 0 until uniLen) prefix[i + 1] = prefix[i] + inverted[i]
-        val detrended = DoubleArray(uniLen) { i ->
-            val a = max(0, i - maHalf)
-            val b = min(uniLen - 1, i + maHalf)
-            inverted[i] - (prefix[b + 1] - prefix[a]) / (b - a + 1)
+        // Linear detrend preserves slow resting heart rates (55–68 BPM) without moving-average distortion
+        var sumT = 0.0; var sumY = 0.0; var sumTT = 0.0; var sumTY = 0.0
+        for (i in 0 until uniLen) {
+            val t = i.toDouble()
+            sumT += t; sumY += inverted[i]
+            sumTT += t * t; sumTY += t * inverted[i]
         }
+        val denomLin = max(1e-9, uniLen * sumTT - sumT * sumT)
+        val slopeLin = (uniLen * sumTY - sumT * sumY) / denomLin
+        val interceptLin = (sumY - slopeLin * sumT) / uniLen
+        val detrended = DoubleArray(uniLen) { i -> inverted[i] - (slopeLin * i + interceptLin) }
+
+        // DC brightness drift across the analysis window (P95 - P5 as % of mean)
+        val uniSorted = uni.sortedArray()
+        val uP5 = uniSorted[(uniSorted.size * 0.05).toInt().coerceIn(0, uniSorted.lastIndex)]
+        val uP95 = uniSorted[(uniSorted.size * 0.95).toInt().coerceIn(0, uniSorted.lastIndex)]
+        val dcVarPct = if (abs(dcMean) > 1.0) {
+            (((uP95 - uP5) / abs(dcMean)) * 100.0).toFloat().coerceIn(0f, 300f)
+        } else 0f
 
         val filtered = applyBandpass(detrended, RESAMPLE_HZ, MIN_HR_HZ, MAX_HR_HZ)
 
@@ -523,6 +596,8 @@ class PpgSignalProcessor {
         // FFT periodogram
         var fftBpm: Float? = null
         var snrDb = -20f
+        var p2rDb = 0f
+        var driftRatio = 0f
         val specMag = FloatArray(spectrumBpmAxis.size)
         if (uniLen >= MIN_SAMPLES_FOR_BPM) {
             fftRe.fill(0.0)
@@ -575,6 +650,34 @@ class PpgSignalProcessor {
             val avgNoise = noisePower / max(1, noiseBins)
             snrDb = (10.0 * log10(max(1e-9, avgSig) / max(1e-9, avgNoise)))
                 .toFloat().coerceIn(-15f, 30f)
+
+            // Peak-to-2nd-competing-peak prominence (dB) — exposes drift/ambiguous peaks even when mean SNR looks decent
+            var maxOtherPwr = 0.0
+            for (k in specStartBin..specEndBin) {
+                val nearFund = abs(k - peakBin) <= 4
+                val nearHarm = harmCenter in specStartBin..specEndBin && abs(k - harmCenter) <= 4
+                if (!nearFund && !nearHarm && power[k] > maxOtherPwr) {
+                    maxOtherPwr = power[k]
+                }
+            }
+            p2rDb = if (maxOtherPwr > 0.0) {
+                (10.0 * log10(max(1e-9, peakPower) / max(1e-9, maxOtherPwr))).toFloat().coerceIn(-10f, 30f)
+            } else 20f
+
+            // Low-frequency drift logged for diagnostics only (not used as a hard gate)
+            fftRe.fill(0.0)
+            fftIm.fill(0.0)
+            for (i in 0 until uniLen) fftRe[i] = detrended[i] * hannWindow[i + wOffset]
+            fftRadix2(fftRe, fftIm)
+            val dStart = max(1, (0.15 / binHz).toInt())
+            val dEnd = max(dStart + 1, (0.72 / binHz).toInt())
+            var maxDriftPwr = 0.0
+            for (k in dStart..dEnd) {
+                val p = fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k]
+                if (p > maxDriftPwr) maxDriftPwr = p
+            }
+            val rawPeakPwr = fftRe[peakBin] * fftRe[peakBin] + fftIm[peakBin] * fftIm[peakBin]
+            driftRatio = (maxDriftPwr / max(1e-9, rawPeakPwr)).toFloat().coerceIn(0f, 999f)
         }
 
         return ChannelEval(
@@ -591,7 +694,10 @@ class PpgSignalProcessor {
             rmssdMs = rmssdMs,
             rrCv = rrCv,
             snrDb = snrDb,
+            p2rDb = p2rDb,
             piPct = piPct,
+            driftRatio = driftRatio,
+            dcVarPct = dcVarPct,
             acRms = acRms,
             specMag = specMag
         )
@@ -625,13 +731,15 @@ class PpgSignalProcessor {
     }
 
     private fun applyBandpass(input: DoubleArray, fs: Double, lowCutHz: Double, highCutHz: Double): DoubleArray {
-        val lp = Biquad.lowPass(fs, highCutHz)
-        val hp = Biquad.highPass(fs, lowCutHz)
+        // 4th-order zero-phase Butterworth high-pass rejects slow breathing/pressure drift much more cleanly
+        val hp1 = Biquad.highPass(fs, lowCutHz, 0.5412)
+        val hp2 = Biquad.highPass(fs, lowCutHz, 1.3065)
+        val lp = Biquad.lowPass(fs, highCutHz, 0.7071)
         val fwd = DoubleArray(input.size)
-        for (i in input.indices) fwd[i] = lp.process(hp.process(input[i]))
-        lp.reset(); hp.reset()
+        for (i in input.indices) fwd[i] = lp.process(hp2.process(hp1.process(input[i])))
+        hp1.reset(); hp2.reset(); lp.reset()
         val out = DoubleArray(input.size)
-        for (i in input.indices.reversed()) out[i] = lp.process(hp.process(fwd[i]))
+        for (i in input.indices.reversed()) out[i] = lp.process(hp2.process(hp1.process(fwd[i])))
         return out
     }
 

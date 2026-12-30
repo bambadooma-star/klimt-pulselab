@@ -45,12 +45,12 @@ class PpgCameraEngine(
         private const val TARGET_RED_MEAN = 158f
         private const val TARGET_RED_MIN = 115f
         private const val TARGET_RED_MAX = 205f
-        private const val HOLD_RED_MIN = 82f
+        private const val HOLD_RED_MIN = 52f
         private const val HOLD_RED_MAX = 225f
         private const val MAX_EXP_60FPS_NS = 15_500_000L
         private const val MAX_EXP_30FPS_NS = 28_000_000L
         private const val MIN_EXP_NS = 200_000L
-        private const val MAX_ANALOG_ISO_CAP = 2400 // klimt maxAnalogSensitivity is 3200
+        private const val MAX_ANALOG_ISO_CAP = 3200 // klimt main maxAnalogSensitivity is 3200 (pure analog gain)
         private const val FRAME_DURATION_60FPS_NS = 16_666_667L
         private const val FRAME_DURATION_30FPS_NS = 33_333_333L
         private const val DEFAULT_EXP_NS = 14_000_000L // Proven sealed-finger baseline on klimt L2
@@ -80,7 +80,7 @@ class PpgCameraEngine(
 
     // Manual exposure & flash state
     @Volatile var manualModeEnabled: Boolean = true
-    @Volatile var flashMode: FlashMode = FlashMode.AUTO
+    @Volatile var flashMode: FlashMode = FlashMode.SESSION
         private set
     @Volatile var sessionForceTorch: Boolean = false
         private set
@@ -350,6 +350,7 @@ class PpgCameraEngine(
     private fun shouldTorchBeOnInitially(): Boolean = when (flashMode) {
         FlashMode.ON -> true
         FlashMode.OFF -> false
+        FlashMode.SESSION -> sessionForceTorch
         FlashMode.AUTO -> sessionForceTorch
     }
 
@@ -359,6 +360,7 @@ class PpgCameraEngine(
             val wantTorch = when (mode) {
                 FlashMode.ON -> true
                 FlashMode.OFF -> false
+                FlashMode.SESSION -> sessionForceTorch
                 FlashMode.AUTO -> sessionForceTorch || fingerDebounced
             }
             if (wantTorch != isTorchCurrentlyOn) {
@@ -370,16 +372,26 @@ class PpgCameraEngine(
     fun setSessionForceTorch(force: Boolean, turnOffImmediately: Boolean = false) {
         sessionForceTorch = force
         bgHandler.post {
-            if (flashMode == FlashMode.AUTO) {
-                if (force) {
-                    if (!isTorchCurrentlyOn) applyTorchState(true)
-                } else if (turnOffImmediately || !fingerDebounced) {
-                    if (turnOffImmediately) {
-                        // Prevent immediate AUTO re-ignition while finger is still resting on lens after session end
-                        autoTorchCooldownUntilMs = android.os.SystemClock.elapsedRealtime() + 3500L
+            when (flashMode) {
+                FlashMode.SESSION -> {
+                    if (force) {
+                        if (!isTorchCurrentlyOn) applyTorchState(true)
+                    } else if (isTorchCurrentlyOn) {
+                        applyTorchState(false)
                     }
-                    if (isTorchCurrentlyOn) applyTorchState(false)
                 }
+                FlashMode.AUTO -> {
+                    if (force) {
+                        if (!isTorchCurrentlyOn) applyTorchState(true)
+                    } else if (turnOffImmediately || !fingerDebounced) {
+                        if (turnOffImmediately) {
+                            // Prevent immediate AUTO re-ignition while finger is still resting on lens after session end
+                            autoTorchCooldownUntilMs = android.os.SystemClock.elapsedRealtime() + 3500L
+                        }
+                        if (isTorchCurrentlyOn) applyTorchState(false)
+                    }
+                }
+                else -> {}
             }
         }
     }
@@ -543,7 +555,10 @@ class PpgCameraEngine(
 
     fun triggerRecalibrate() {
         bgHandler.post {
-            if (!isTorchCurrentlyOn && flashMode != FlashMode.OFF) {
+            val allowTorch = flashMode == FlashMode.ON ||
+                flashMode == FlashMode.AUTO ||
+                (flashMode == FlashMode.SESSION && sessionForceTorch)
+            if (!isTorchCurrentlyOn && allowTorch) {
                 applyTorchState(true)
                 return@post
             }

@@ -13,6 +13,7 @@ enum class SignalChannel(val label: String) {
 
 enum class FlashMode(val label: String) {
     OFF("כבוי"),
+    SESSION("בסשן"),
     AUTO("אוטומטי"),
     ON("דלוק")
 }
@@ -184,8 +185,12 @@ data class PpgMetrics(
     val fftBpm: Float? = null,
     val rrBpm: Float? = null,
     val snrDb: Float = -20f,
+    val p2rDb: Float = 0f,
     val qualityPct: Int = 0,
     val piPct: Float = 0f,
+    val driftRatio: Float = 0f,
+    val dcVarPct: Float = 0f,
+    val isStrictClean: Boolean = false,
     val stabilityProgress: Float = 0f,
     val rmssdMs: Float? = null,
     val lastRrMs: Float? = null,

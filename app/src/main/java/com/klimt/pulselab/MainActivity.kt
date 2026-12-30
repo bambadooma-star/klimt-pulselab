@@ -339,9 +339,9 @@ class MainActivity : Activity() {
 
     private fun startSession() {
         if (cameraEngine.flashMode == FlashMode.OFF) {
-            cameraEngine.setFlashMode(FlashMode.AUTO)
+            cameraEngine.setFlashMode(FlashMode.SESSION)
             refreshFlashChips()
-            Toast.makeText(this, "הפלאש הועבר ל\"אוטומטי\" כדי לאפשר מדידה", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "הפלאש הועבר ל\"בסשן\" וייכבה מיד בסיום", Toast.LENGTH_SHORT).show()
         }
         if (isPaused) {
             isPaused = false
@@ -354,6 +354,7 @@ class MainActivity : Activity() {
         liveCard.visibility = View.VISIBLE
 
         processor.reset()
+        cameraEngine.setSessionForceTorch(force = true, turnOffImmediately = false)
         cameraEngine.triggerRecalibrate()
 
         synchronized(sessionLock) {
@@ -370,7 +371,6 @@ class MainActivity : Activity() {
             sessionFileName = diagFileName
             sessionActive = true
         }
-        cameraEngine.setSessionForceTorch(force = true, turnOffImmediately = false)
         refreshControlButtons()
         if (hapticEnabled) {
             getVibrator()?.let { if (it.hasVibrator()) it.vibrate(VibrationEffect.createOneShot(25, 90)) }
@@ -475,7 +475,7 @@ class MainActivity : Activity() {
             val name = "diag_${Build.DEVICE}_L${lensId}_$stamp.csv"
             val f = File(dir, name)
             diagWriter = BufferedWriter(FileWriter(f)).apply {
-                write("timestamp_ns,r,g,b,y,channel_val,clip_pct,exp_us,iso,fps,manual_lock,session_active,state,bpm,snr_db,rr_ms,pi_pct\n")
+                write("timestamp_ns,r,g,b,y,channel_val,clip_pct,exp_us,iso,fps,manual_lock,session_active,state,bpm,snr_db,rr_ms,pi_pct,drift_ratio,dc_var_pct\n")
             }
             diagFile = f
             diagFileName = name
@@ -519,6 +519,8 @@ class MainActivity : Activity() {
         snr: Float?,
         rr: Float?,
         pi: Float?,
+        drift: Float?,
+        dcVar: Float?,
         nowMs: Long
     ) {
         synchronized(diagLock) {
@@ -543,7 +545,7 @@ class MainActivity : Activity() {
                 w.write(
                     String.format(
                         Locale.US,
-                        "%d,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f,%.0f,%d,%.2f,%d,%d,%s,%s,%s,%s,%s\n",
+                        "%d,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f,%.0f,%d,%.2f,%d,%d,%s,%s,%s,%s,%s,%s,%s\n",
                         frame.timestampNs,
                         frame.r, frame.g, frame.b, frame.y, rawVal,
                         frame.clipPct,
@@ -556,7 +558,9 @@ class MainActivity : Activity() {
                         bpm?.let { String.format(Locale.US, "%.2f", it) } ?: "",
                         snr?.let { String.format(Locale.US, "%.2f", it) } ?: "",
                         rr?.let { String.format(Locale.US, "%.1f", it) } ?: "",
-                        pi?.let { String.format(Locale.US, "%.2f", it) } ?: ""
+                        pi?.let { String.format(Locale.US, "%.2f", it) } ?: "",
+                        drift?.let { String.format(Locale.US, "%.2f", it) } ?: "",
+                        dcVar?.let { String.format(Locale.US, "%.1f", it) } ?: ""
                     )
                 )
                 diagRowCount++
@@ -579,7 +583,7 @@ class MainActivity : Activity() {
 
         val now = SystemClock.elapsedRealtime()
         if (now - lastUiUpdateMs < 65L) {
-            writeDiagRow(frame, rawVal, null, null, null, null, null, now)
+            writeDiagRow(frame, rawVal, null, null, null, null, null, null, null, now)
             return
         }
         val dtSec = ((now - lastAnalyzeMs).coerceIn(0L, 400L)) / 1000f
@@ -593,7 +597,10 @@ class MainActivity : Activity() {
             isCalibrating = cameraEngine.isCalibrating
         )
 
-        writeDiagRow(frame, rawVal, metrics.state, metrics.bpm, metrics.snrDb, metrics.lastRrMs, metrics.piPct, now)
+        writeDiagRow(
+            frame, rawVal, metrics.state, metrics.bpm, metrics.snrDb,
+            metrics.lastRrMs, metrics.piPct, metrics.driftRatio, metrics.dcVarPct, now
+        )
 
         var shouldFinish = false
         val cleanSecSnap: Float
@@ -601,8 +608,12 @@ class MainActivity : Activity() {
         synchronized(sessionLock) {
             if (sessionActive) {
                 sessionChannelUsed = metrics.activeChannelLabel
-                if (metrics.bpm != null && !metrics.bpmStale && metrics.snrDb >= 5.5f) {
-                    sessionBpmSamples.add(metrics.bpm)
+                // Strict accuracy gate: only collect samples when brightness, lock, PI%, drift, and SNR are all clean
+                val strictlyAcceptable = metrics.isStrictClean &&
+                    metrics.bpm != null &&
+                    (metrics.state == SignalState.MEASURING || metrics.state == SignalState.LOCKED_GOOD)
+                if (strictlyAcceptable) {
+                    sessionBpmSamples.add(metrics.bpm!!)
                     sessionSnrSamples.add(metrics.snrDb)
                     if (metrics.piPct > 0f) sessionPiSamples.add(metrics.piPct)
                     metrics.rmssdMs?.let { sessionRmssdSamples.add(it) }
@@ -654,31 +665,40 @@ class MainActivity : Activity() {
                     statusDetailText.text = m.statusDetail
                 }
                 SignalState.POOR_SIGNAL -> {
-                    stateLine.text = "סשן מושהה — ייצב אצבע"
+                    stateLine.text = "מחכה לאות יציב (${String.format(Locale.US, "%.0f/%.0f", cleanSecSnap, SESSION_CLEAN_TARGET_SEC)} שנ׳)"
                     stateLine.setTextColor(0xFFF5B041.toInt())
                     (stateDot.background as? GradientDrawable)?.setColor(0xFFF5B041.toInt())
-                    statusDetailText.text = "סופר רק שניות נקיות (${String.format(Locale.US, "%.0f/%.0f", cleanSecSnap, SESSION_CLEAN_TARGET_SEC)} שנ׳)"
+                    statusDetailText.text = m.statusDetail
                 }
                 else -> {
-                    stateLine.text = "סשן פעיל (${sessionActivity.shortLabel}) · ~${remaining} שנ׳"
-                    stateLine.setTextColor(0xFF18D48F.toInt())
-                    (stateDot.background as? GradientDrawable)?.setColor(0xFF18D48F.toInt())
-                    statusDetailText.text = "נאספו $sampleCountSnap דוגמאות · SNR ${String.format(Locale.US, "%.1f", m.snrDb)} dB"
+                    if (!m.isStrictClean) {
+                        stateLine.text = "מייצב (${String.format(Locale.US, "%.0f/%.0f", cleanSecSnap, SESSION_CLEAN_TARGET_SEC)} שנ׳)"
+                        stateLine.setTextColor(0xFFF5B041.toInt())
+                        (stateDot.background as? GradientDrawable)?.setColor(0xFFF5B041.toInt())
+                        statusDetailText.text = m.statusDetail
+                    } else {
+                        stateLine.text = "אוסף דוגמאות נקיות · ~${remaining} שנ׳"
+                        stateLine.setTextColor(0xFF18D48F.toInt())
+                        (stateDot.background as? GradientDrawable)?.setColor(0xFF18D48F.toInt())
+                        statusDetailText.text = "נאספו $sampleCountSnap דוגמאות · SNR ${String.format(Locale.US, "%.1f", m.snrDb)} dB · P2R ${String.format(Locale.US, "%.1f", m.p2rDb)} dB"
+                    }
                 }
             }
         } else {
-            stateLine.text = if (m.state == SignalState.NO_FINGER) "מוכן לסשן חדש" else m.state.hebrewLabel
+            stateLine.text = if (m.state == SignalState.NO_FINGER) "מוכן למדידה" else m.state.hebrewLabel
             stateLine.setTextColor(m.state.colorHex)
             (stateDot.background as? GradientDrawable)?.setColor(m.state.colorHex)
             statusDetailText.text = when {
                 !cameraEngine.isTorchCurrentlyOn && cameraEngine.flashMode == FlashMode.OFF ->
-                    "הפלאש כבוי — בחר \"אוטומטי\" או \"דלוק\" כדי למדוד"
+                    "1. כסה עדשה (L3) + פלאש בעדינות   2. לחץ \"התחל סשן\""
+                !cameraEngine.isTorchCurrentlyOn && cameraEngine.flashMode == FlashMode.SESSION ->
+                    "1. הנח אצבע על L3 + הפלאש   2. לחץ \"התחל סשן\" (פלאש יידלק רק במדידה)"
                 !cameraEngine.isTorchCurrentlyOn && m.state == SignalState.NO_FINGER ->
-                    "פלאש במצב המתנה (כבוי) — כסה את העדשה או לחץ \"התחל סשן\""
+                    "הנח אצבע על L3 והפלאש כדי להתחיל, או לחץ \"התחל סשן\""
                 m.state == SignalState.NO_FINGER ->
-                    "כוון אצבע בלב (אדום אחיד) ואז לחץ \"התחל סשן\""
+                    "כוון כך שהלב למעלה אדום ואחיד, לחיצה עדינה בלבד"
                 else ->
-                    "לחץ \"התחל סשן\" לקבלת ממוצע נמוך / רגיל / גבוה"
+                    "נראה טוב! השאר בלי לזוז ולחץ \"התחל סשן\""
             }
         }
 
@@ -1952,11 +1972,12 @@ class MainActivity : Activity() {
 
     private fun refreshFlashChips() {
         flashRow.removeAllViews()
-        val modes = listOf(FlashMode.OFF, FlashMode.AUTO, FlashMode.ON)
+        val modes = listOf(FlashMode.OFF, FlashMode.SESSION, FlashMode.AUTO, FlashMode.ON)
         modes.forEachIndexed { idx, mode ->
             val selected = mode == cameraEngine.flashMode
             val accent = when (mode) {
                 FlashMode.OFF -> 0xFF94A3B8.toInt()
+                FlashMode.SESSION -> 0xFF18D48F.toInt()
                 FlashMode.AUTO -> 0xFF38BDF8.toInt()
                 FlashMode.ON -> 0xFFF5B041.toInt()
             }
