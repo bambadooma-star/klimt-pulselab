@@ -57,6 +57,9 @@ class MainActivity : Activity() {
         private const val KEY_HISTORY = "sessions_v2_json"
         private const val KEY_REF_BPM = "ref_bpm"
         private const val KEY_PROFILE = "user_profile_json"
+        private const val KEY_AUTO_UPDATE = "auto_update_check"
+        private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
+        private const val UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
         private const val SESSION_CLEAN_TARGET_SEC = 20f
         private const val MAX_HISTORY = 100
         private const val MIN_DIAG_ROWS_TO_KEEP = 60
@@ -234,6 +237,15 @@ class MainActivity : Activity() {
     private lateinit var sexRow: LinearLayout
     private lateinit var fitnessRow: LinearLayout
     private lateinit var profileSummaryCard: TextView
+    private lateinit var updateStatusText: TextView
+    private lateinit var updateProgressTrack: View
+    private lateinit var updateProgressFill: View
+    private lateinit var updateActionBtn: TextView
+    private lateinit var autoUpdateChip: TextView
+    private lateinit var appUpdater: AppUpdater
+    private var availableUpdate: UpdateInfo? = null
+    private var autoUpdateCheck = true
+    private var lastUpdateCheckMs = 0L
     private var pendingSex: Sex = Sex.UNSPECIFIED
     private var pendingFitness: FitnessLevel = FitnessLevel.AVERAGE
 
@@ -255,6 +267,7 @@ class MainActivity : Activity() {
         loadPrefs()
         pendingSex = profile.sex
         pendingFitness = profile.fitnessLevel
+        appUpdater = AppUpdater(this, appVersionName)
 
         cameraEngine = PpgCameraEngine(
             context = this,
@@ -284,6 +297,8 @@ class MainActivity : Activity() {
         if (!hasCameraPermission()) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
         }
+
+        maybeAutoCheckUpdates()
     }
 
     override fun onResume() {
@@ -306,6 +321,7 @@ class MainActivity : Activity() {
         manualHandler.removeCallbacks(manualTickRunnable)
         if (sessionActive) cancelSession(silent = true)
         closeDiagWriter()
+        appUpdater.unregister()
         cameraEngine.release()
         super.onDestroy()
     }
@@ -1816,6 +1832,66 @@ class MainActivity : Activity() {
         summaryCard.addView(profileSummaryCard)
         col.addView(summaryCard, cardParams(8))
 
+        val updateCard = cardContainer().apply { setPadding(dp(14), dp(12), dp(14), dp(12)) }
+        updateCard.addView(sectionLabel("עדכוני אפליקציה (GitHub Releases)"))
+        updateStatusText = TextView(this).apply {
+            text = "גרסה מותקנת: v$appVersionName"
+            textSize = 12.5f
+            setTextColor(0xFFDCE4F0.toInt())
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        updateCard.addView(updateStatusText)
+
+        val upTrackWrap = android.widget.FrameLayout(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        updateProgressTrack = View(this).apply {
+            background = pillBg(0xFF1A2332.toInt(), 0xFF1A2332.toInt(), radius = 4f)
+            layoutParams = android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        updateProgressFill = View(this).apply {
+            background = pillBg(0xFF18D48F.toInt(), 0xFF18D48F.toInt(), radius = 4f)
+            layoutParams = android.widget.FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        upTrackWrap.addView(updateProgressTrack)
+        upTrackWrap.addView(updateProgressFill)
+        updateCard.addView(upTrackWrap)
+
+        val updateBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        updateActionBtn = actionButton("בדוק עדכונים") {
+            val found = availableUpdate
+            if (found != null) {
+                startInAppUpdate(found, upTrackWrap)
+            } else {
+                runUpdateCheck(manual = true, progressWrap = upTrackWrap)
+            }
+        }.apply {
+            textSize = 12.5f
+            setTextColor(0xFF06080D.toInt())
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = pillBg(0xFF38BDF8.toInt(), 0xFF38BDF8.toInt(), radius = 10f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        }
+        updateBtnRow.addView(updateActionBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+            marginEnd = dp(8)
+        })
+        autoUpdateChip = actionButton(autoUpdateLabel()) {
+            autoUpdateCheck = !autoUpdateCheck
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_AUTO_UPDATE, autoUpdateCheck).apply()
+            refreshAutoUpdateChip()
+        }.apply {
+            textSize = 11.5f
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+        }
+        updateBtnRow.addView(autoUpdateChip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        updateCard.addView(updateBtnRow)
+        refreshAutoUpdateChip()
+        col.addView(updateCard, cardParams(8))
+
         col.addView(TextView(this).apply {
             text = "PulseLab v$appVersionName · Xiaomi 15T Pro (klimt)"
             textSize = 11f
@@ -2525,6 +2601,8 @@ class MainActivity : Activity() {
     // ---- Persistence ----
     private fun loadPrefs() {
         val sp = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        autoUpdateCheck = sp.getBoolean(KEY_AUTO_UPDATE, true)
+        lastUpdateCheckMs = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
         val pRaw = sp.getString(KEY_PROFILE, null)
         if (pRaw != null) {
             try {
@@ -2586,6 +2664,124 @@ class MainActivity : Activity() {
                 )
             }
         } catch (_: Exception) {}
+    }
+
+    private fun autoUpdateLabel(): String =
+        if (autoUpdateCheck) "בדיקה אוטומטית: פעילה" else "בדיקה אוטומטית: כבויה"
+
+    private fun refreshAutoUpdateChip() {
+        if (!::autoUpdateChip.isInitialized) return
+        autoUpdateChip.text = autoUpdateLabel()
+        val accent = if (autoUpdateCheck) 0xFF18D48F.toInt() else 0xFF64748B.toInt()
+        autoUpdateChip.setTextColor(if (autoUpdateCheck) 0xFF18D48F.toInt() else 0xFF94A3B8.toInt())
+        autoUpdateChip.background = pillBg(0xFF141C28.toInt(), accent, radius = 10f)
+    }
+
+    private fun maybeAutoCheckUpdates() {
+        if (!autoUpdateCheck) return
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateCheckMs < UPDATE_CHECK_INTERVAL_MS) return
+        lastUpdateCheckMs = now
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_LAST_UPDATE_CHECK, now).apply()
+        appUpdater.checkForUpdates { info, _, _ ->
+            if (isFinishing || isDestroyed) return@checkForUpdates
+            if (info != null) {
+                availableUpdate = info
+                if (::updateStatusText.isInitialized) {
+                    updateStatusText.text = "זמינה גרסה חדשה: ${info.tagName} (מותקנת v$appVersionName)"
+                    updateStatusText.setTextColor(0xFF18D48F.toInt())
+                    updateActionBtn.text = "עדכן ל-${info.tagName}"
+                    updateActionBtn.background = pillBg(0xFF18D48F.toInt(), 0xFF18D48F.toInt(), radius = 10f)
+                }
+                showUpdateDialog(info)
+            }
+        }
+    }
+
+    private fun runUpdateCheck(manual: Boolean, progressWrap: View) {
+        updateStatusText.text = "בודק עדכונים ב-GitHub..."
+        updateStatusText.setTextColor(0xFF94A3B8.toInt())
+        updateActionBtn.isEnabled = false
+        val now = System.currentTimeMillis()
+        lastUpdateCheckMs = now
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_LAST_UPDATE_CHECK, now).apply()
+        appUpdater.checkForUpdates { info, isLatest, err ->
+            if (isFinishing || isDestroyed) return@checkForUpdates
+            updateActionBtn.isEnabled = true
+            when {
+                info != null -> {
+                    availableUpdate = info
+                    val mb = String.format(Locale.US, "%.1f MB", info.apkSizeBytes / (1024f * 1024f))
+                    updateStatusText.text = "זמינה גרסה חדשה ${info.tagName} ($mb)\n${info.releaseNotes}"
+                    updateStatusText.setTextColor(0xFF18D48F.toInt())
+                    updateActionBtn.text = "עדכן ל-${info.tagName}"
+                    updateActionBtn.background = pillBg(0xFF18D48F.toInt(), 0xFF18D48F.toInt(), radius = 10f)
+                    if (manual) showUpdateDialog(info)
+                }
+                isLatest -> {
+                    availableUpdate = null
+                    progressWrap.visibility = View.GONE
+                    updateStatusText.text = "אתה על הגרסה העדכנית ביותר (v$appVersionName) ✓"
+                    updateStatusText.setTextColor(0xFF18D48F.toInt())
+                    updateActionBtn.text = "בדוק עדכונים"
+                    updateActionBtn.background = pillBg(0xFF38BDF8.toInt(), 0xFF38BDF8.toInt(), radius = 10f)
+                }
+                else -> {
+                    updateStatusText.text = err ?: "בדיקת עדכונים נכשלה"
+                    updateStatusText.setTextColor(0xFFF5B041.toInt())
+                }
+            }
+        }
+    }
+
+    private fun showUpdateDialog(info: UpdateInfo) {
+        if (isFinishing || isDestroyed) return
+        val mb = if (info.apkSizeBytes > 0L) String.format(Locale.US, " (%.1f MB)", info.apkSizeBytes / (1024f * 1024f)) else ""
+        val notesPart = if (info.releaseNotes.isNotBlank()) "\n\n${info.releaseNotes}" else ""
+        android.app.AlertDialog.Builder(this)
+            .setTitle("עדכון זמין: ${info.tagName}$mb")
+            .setMessage("מותקנת כרגע v$appVersionName.$notesPart")
+            .setPositiveButton("עדכן עכשיו") { _, _ ->
+                activeTab = AppTab.PROFILE
+                refreshTabs()
+                val parentWrap = (updateProgressTrack.parent as? View) ?: updateProgressTrack
+                startInAppUpdate(info, parentWrap)
+            }
+            .setNeutralButton("דפדפן") { _, _ ->
+                appUpdater.openInBrowser(this, info.apkUrl)
+            }
+            .setNegativeButton("לא עכשיו", null)
+            .show()
+    }
+
+    private fun startInAppUpdate(info: UpdateInfo, progressWrap: View) {
+        progressWrap.visibility = View.VISIBLE
+        updateActionBtn.isEnabled = false
+        appUpdater.downloadAndInstall(
+            activity = this,
+            info = info,
+            onProgress = { pct ->
+                if (isFinishing || isDestroyed) return@downloadAndInstall
+                val tw = updateProgressTrack.width
+                if (tw > 0) {
+                    val lp = updateProgressFill.layoutParams
+                    lp.width = (tw * pct) / 100
+                    updateProgressFill.layoutParams = lp
+                }
+                updateStatusText.text = "מוריד ${info.tagName}... $pct%"
+            },
+            onStatus = { msg, isErr ->
+                if (isFinishing || isDestroyed) return@downloadAndInstall
+                updateStatusText.text = msg
+                updateStatusText.setTextColor(if (isErr) 0xFFFF5C77.toInt() else 0xFF18D48F.toInt())
+                updateActionBtn.isEnabled = true
+                if (isErr) {
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        )
     }
 
     private fun saveProfile() {
