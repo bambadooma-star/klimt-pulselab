@@ -176,7 +176,8 @@ class PpgSignalProcessor {
         latest: PpgFrame,
         selectedChannel: SignalChannel,
         manualModeEnabled: Boolean,
-        isCalibrating: Boolean
+        isCalibrating: Boolean,
+        lockAutoChannel: Boolean = false
     ): PpgMetrics {
         if (!latest.fingerDetected) {
             return PpgMetrics(
@@ -286,25 +287,31 @@ class PpgSignalProcessor {
         // Real klimt CSV data showed RED resists slow pressure drift far better than G / R/G,
         // so bias AUTO toward RED and only switch when an alternative beats it cleanly (>2.5 dB)
         // with a plausible heart rate (>48 BPM).
+        // When a session is active, lock AUTO onto its active channel (defaults to RED after reset)
+        // so mid-session channel switches never introduce BPM jumps or spread inflation.
         val eval: ChannelEval = if (selectedChannel == SignalChannel.AUTO) {
-            val candR = evaluateChannel(SignalChannel.RED, ts, rArr, gArr, bArr, yArr)
-            val candG = evaluateChannel(SignalChannel.GREEN, ts, rArr, gArr, bArr, yArr)
-            val candRG = evaluateChannel(SignalChannel.RG_RATIO, ts, rArr, gArr, bArr, yArr)
-            val candidates = listOf(candR, candG, candRG)
-            val current = candidates.firstOrNull { it.channel == autoChosenChannel } ?: candR
-            val viable = candidates.filter { it.channel == SignalChannel.RED || (it.fftBpm ?: 0f) >= 49f }
-            val best = viable.maxByOrNull { c ->
-                if (c.channel == SignalChannel.RED) c.snrDb + 1.0f else c.snrDb
-            } ?: candR
-            val canSwitch = (latest.timestampNs - lastAutoSwitchNs) > 2_500_000_000L
-            val bestEffective = if (best.channel == SignalChannel.RED) best.snrDb + 1.0f else best.snrDb
-            val curEffective = if (current.channel == SignalChannel.RED) current.snrDb + 1.0f else current.snrDb
-            if (canSwitch && best.channel != current.channel && bestEffective > curEffective + 2.0f) {
-                autoChosenChannel = best.channel
-                lastAutoSwitchNs = latest.timestampNs
-                best
+            if (lockAutoChannel) {
+                evaluateChannel(autoChosenChannel, ts, rArr, gArr, bArr, yArr)
             } else {
-                current
+                val candR = evaluateChannel(SignalChannel.RED, ts, rArr, gArr, bArr, yArr)
+                val candG = evaluateChannel(SignalChannel.GREEN, ts, rArr, gArr, bArr, yArr)
+                val candRG = evaluateChannel(SignalChannel.RG_RATIO, ts, rArr, gArr, bArr, yArr)
+                val candidates = listOf(candR, candG, candRG)
+                val current = candidates.firstOrNull { it.channel == autoChosenChannel } ?: candR
+                val viable = candidates.filter { it.channel == SignalChannel.RED || (it.fftBpm ?: 0f) >= 49f }
+                val best = viable.maxByOrNull { c ->
+                    if (c.channel == SignalChannel.RED) c.snrDb + 1.0f else c.snrDb
+                } ?: candR
+                val canSwitch = (latest.timestampNs - lastAutoSwitchNs) > 2_500_000_000L
+                val bestEffective = if (best.channel == SignalChannel.RED) best.snrDb + 1.0f else best.snrDb
+                val curEffective = if (current.channel == SignalChannel.RED) current.snrDb + 1.0f else current.snrDb
+                if (canSwitch && best.channel != current.channel && bestEffective > curEffective + 2.0f) {
+                    autoChosenChannel = best.channel
+                    lastAutoSwitchNs = latest.timestampNs
+                    best
+                } else {
+                    current
+                }
             }
         } else {
             evaluateChannel(selectedChannel, ts, rArr, gArr, bArr, yArr)

@@ -590,11 +590,13 @@ class MainActivity : Activity() {
         lastAnalyzeMs = now
         lastUiUpdateMs = now
 
+        val isSessionRunning = synchronized(sessionLock) { sessionActive }
         val metrics = processor.analyze(
             latest = frame,
             selectedChannel = selectedChannel,
             manualModeEnabled = cameraEngine.manualModeEnabled,
-            isCalibrating = cameraEngine.isCalibrating
+            isCalibrating = cameraEngine.isCalibrating,
+            lockAutoChannel = isSessionRunning
         )
 
         writeDiagRow(
