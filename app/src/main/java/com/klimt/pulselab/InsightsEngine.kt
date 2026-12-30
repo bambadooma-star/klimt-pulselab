@@ -311,7 +311,12 @@ object InsightsEngine {
                 val tagStr = if (s.tags.isNotEmpty()) " [${s.tags.joinToString(",") { it.label }}]" else ""
                 val src = if (s.lensId == "MAN") "ידני30ש׳" else "L${s.lensId}"
                 val valStr = s.avgBpm?.let { String.format(Locale.US, "%.1f BPM", it) } ?: "--"
-                appendLine("• ${fmt.format(java.util.Date(s.timestampMs))} | ${s.dayPart.label} | ${s.activity.shortLabel} | $src | ${s.consistency.shortLabel} | $valStr$tagStr")
+                val diag = if (s.lensId == "MAN") "" else String.format(
+                    Locale.US,
+                    " (SNR %.1f | PI %.1f%% | SD ±%.1f | spr %.1f | %s)",
+                    s.snrDb, s.piPct, s.stdBpm, s.spreadBpm, s.channel
+                )
+                appendLine("• ${fmt.format(java.util.Date(s.timestampMs))} | ${s.dayPart.label} | ${s.activity.shortLabel} | $src | ${s.consistency.shortLabel} | $valStr$diag$tagStr")
             }
             appendLine()
             appendLine("* יומן מעקב אישי בלבד — אינו מכשיר רפואי ואינו מחליף אבחון או הולטר.")

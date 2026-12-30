@@ -11,8 +11,8 @@ android {
         applicationId = "com.klimt.pulselab"
         minSdk = 28
         targetSdk = 36
-        versionCode = 15
-        versionName = "7.8.0"
+        versionCode = 16
+        versionName = "7.9.0"
     }
 
     buildTypes {

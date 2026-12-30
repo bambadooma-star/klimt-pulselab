@@ -22,13 +22,13 @@ class PpgSignalProcessor {
 
     companion object {
         const val RESAMPLE_HZ = 60.0
-        const val FFT_SIZE = 1024
-        const val WINDOW_SAMPLES = 480 // 8.0s
+        const val FFT_SIZE = 2048
+        const val WINDOW_SAMPLES = 720 // 12.0s — captures ~12 beats at 60 BPM & averages breathing/RSA
         const val DISPLAY_SAMPLES = 270 // 4.5s
         const val MIN_SAMPLES_FOR_BPM = 180 // 3.0s
         const val MIN_HR_HZ = 0.78 // ~47 BPM — cuts slow finger-pressure drift near 40 BPM
         const val MAX_HR_HZ = 3.35 // ~201 BPM
-        const val MAX_BUFFER_FRAMES = 900
+        const val MAX_BUFFER_FRAMES = 1020 // 17s at 60 fps
         const val GOOD_SNR_DB = 6.0f
         const val STRICT_MIN_P2R_DB = 3.5f
         const val STRICT_MIN_RED = 40f
@@ -60,7 +60,7 @@ class PpgSignalProcessor {
     private var smoothedBpm: Float? = null
     private var lastGoodBpmTsNs: Long = 0L
     private var lastReportedBeatTsNs: Long = 0L
-    private var smoothedWaveScale: Double = 1.0
+    private var smoothedWaveScale: Double = 0.01
     private var steadyAccumSec: Double = 0.0
     private var lastAnalyzeTsNs: Long = 0L
     private var lockChimeFired: Boolean = false
@@ -88,7 +88,7 @@ class PpgSignalProcessor {
         smoothedBpm = null
         lastGoodBpmTsNs = 0L
         lastReportedBeatTsNs = 0L
-        smoothedWaveScale = 1.0
+        smoothedWaveScale = 0.01
         steadyAccumSec = 0.0
         lastAnalyzeTsNs = 0L
         lockChimeFired = false
@@ -331,11 +331,11 @@ class PpgSignalProcessor {
             brightEnough && !ambientLeak && piSane && dcStable && snrOk
 
         // Update waveform display scale ONCE for the selected winning channel (avoids AUTO amplitude jumping)
-        val targetWaveScale = max(0.10, eval.acRms * 2.5)
+        val targetWaveScale = max(0.001, eval.acRms * 2.5)
         smoothedWaveScale = smoothedWaveScale * 0.78 + targetWaveScale * 0.22
         val dispStart = max(0, eval.uniLen - DISPLAY_SAMPLES)
         val dispLen = eval.uniLen - dispStart
-        val safeScale = max(0.10, smoothedWaveScale)
+        val safeScale = max(0.001, smoothedWaveScale)
         val stableDispWave = FloatArray(dispLen) { i ->
             (eval.filtered[dispStart + i] / safeScale).coerceIn(-1.6, 1.6).toFloat()
         }
@@ -520,7 +520,28 @@ class PpgSignalProcessor {
         }
 
         val dcMean = uni.average()
-        val inverted = DoubleArray(uniLen) { -(uni[it] - dcMean) }
+        // Beer-Lambert log transform: converts multiplicative pressure/brightness drift into additive offset
+        val logUni = DoubleArray(uniLen) { ln(max(1.0, uni[it])) }
+        // Gentle 5.0× MAD derivative clamp removes sudden micro-twitches/taps without clipping systolic upstrokes
+        val despiked = DoubleArray(uniLen)
+        despiked[0] = logUni[0]
+        if (uniLen >= 10) {
+            val diffs = DoubleArray(uniLen - 1) { i -> logUni[i + 1] - logUni[i] }
+            val sortedDiffs = diffs.sortedArray()
+            val medDiff = sortedDiffs[sortedDiffs.size / 2]
+            val absDev = DoubleArray(diffs.size) { i -> abs(diffs[i] - medDiff) }
+            absDev.sort()
+            val madSigma = max(1e-5, 1.4826 * absDev[absDev.size / 2])
+            val limit = 5.0 * madSigma
+            for (i in diffs.indices) {
+                val clamped = (diffs[i] - medDiff).coerceIn(-limit, limit) + medDiff
+                despiked[i + 1] = despiked[i] + clamped
+            }
+        } else {
+            for (i in 1 until uniLen) despiked[i] = logUni[i]
+        }
+        val logMean = despiked.average()
+        val inverted = DoubleArray(uniLen) { -(despiked[it] - logMean) }
 
         // Linear detrend preserves slow resting heart rates (55–68 BPM) without moving-average distortion
         var sumT = 0.0; var sumY = 0.0; var sumTT = 0.0; var sumTY = 0.0
@@ -552,14 +573,12 @@ class PpgSignalProcessor {
         for (v in statVals) acSumSq += v * v
         val acRms = sqrt(acSumSq / max(1, statVals.size))
 
-        // Robust P90 - P10 amplitude for PI% (ignores sudden motion spikes!)
+        // Robust P90 - P10 amplitude for PI% (in log domain, Δln(I) ≈ ΔI/I directly!)
         val sortedAbs = statVals.sortedArray()
         val p10 = sortedAbs[(sortedAbs.size * 0.10).toInt().coerceIn(0, sortedAbs.lastIndex)]
         val p90 = sortedAbs[(sortedAbs.size * 0.90).toInt().coerceIn(0, sortedAbs.lastIndex)]
         val robustP2P = max(0.0, p90 - p10)
-        val piPct = if (abs(dcMean) > 1.0) {
-            ((robustP2P / abs(dcMean)) * 100.0).coerceIn(0.0, 15.0).toFloat()
-        } else 0f
+        val piPct = (robustP2P * 100.0).coerceIn(0.0, 15.0).toFloat()
 
         // Placeholder dispWave; final normalized waveform is computed once for the winning channel
         val dispStart = max(0, uniLen - DISPLAY_SAMPLES)
@@ -609,8 +628,9 @@ class PpgSignalProcessor {
         if (uniLen >= MIN_SAMPLES_FOR_BPM) {
             fftRe.fill(0.0)
             fftIm.fill(0.0)
-            val wOffset = WINDOW_SAMPLES - uniLen
-            for (i in 0 until uniLen) fftRe[i] = filtered[i] * hannWindow[i + wOffset]
+            val winDenom = max(1, uniLen - 1).toDouble()
+            val curWin = DoubleArray(uniLen) { i -> 0.5 * (1.0 - cos(2.0 * PI * i / winDenom)) }
+            for (i in 0 until uniLen) fftRe[i] = filtered[i] * curWin[i]
             fftRadix2(fftRe, fftIm)
 
             val power = DoubleArray(FFT_SIZE / 2)
@@ -640,11 +660,13 @@ class PpgSignalProcessor {
             fftBpm = (refinedHz * 60.0).toFloat()
 
             val harmCenter = (refinedHz * 2.0 / binHz).toInt()
+            val fundHalf = max(3, FFT_SIZE / 340)
+            val p2rHalf = max(4, FFT_SIZE / 250)
             var sigPower = 0.0; var sigBins = 0.0
             var noisePower = 0.0; var noiseBins = 0
             for (k in specStartBin..specEndBin) {
-                val inFund = abs(k - peakBin) <= 3
-                val inHarm = harmCenter in specStartBin..specEndBin && abs(k - harmCenter) <= 3
+                val inFund = abs(k - peakBin) <= fundHalf
+                val inHarm = harmCenter in specStartBin..specEndBin && abs(k - harmCenter) <= fundHalf
                 if (inFund) {
                     sigPower += power[k]; sigBins += 1.0
                 } else if (inHarm) {
@@ -661,8 +683,8 @@ class PpgSignalProcessor {
             // Peak-to-2nd-competing-peak prominence (dB) — exposes drift/ambiguous peaks even when mean SNR looks decent
             var maxOtherPwr = 0.0
             for (k in specStartBin..specEndBin) {
-                val nearFund = abs(k - peakBin) <= 4
-                val nearHarm = harmCenter in specStartBin..specEndBin && abs(k - harmCenter) <= 4
+                val nearFund = abs(k - peakBin) <= p2rHalf
+                val nearHarm = harmCenter in specStartBin..specEndBin && abs(k - harmCenter) <= p2rHalf
                 if (!nearFund && !nearHarm && power[k] > maxOtherPwr) {
                     maxOtherPwr = power[k]
                 }
@@ -674,7 +696,7 @@ class PpgSignalProcessor {
             // Low-frequency drift logged for diagnostics only (not used as a hard gate)
             fftRe.fill(0.0)
             fftIm.fill(0.0)
-            for (i in 0 until uniLen) fftRe[i] = detrended[i] * hannWindow[i + wOffset]
+            for (i in 0 until uniLen) fftRe[i] = detrended[i] * curWin[i]
             fftRadix2(fftRe, fftIm)
             val dStart = max(1, (0.15 / binHz).toInt())
             val dEnd = max(dStart + 1, (0.72 / binHz).toInt())
@@ -712,7 +734,7 @@ class PpgSignalProcessor {
 
     private fun detectPeaks(signal: DoubleArray, startIdx: Int, endIdx: Int, acRms: Double): List<Int> {
         val peaks = mutableListOf<Int>()
-        if (acRms < 1e-4) return peaks
+        if (acRms < 1e-5) return peaks
         val minDistance = (0.30 * RESAMPLE_HZ).toInt()
         val minHeight = acRms * 0.52
 

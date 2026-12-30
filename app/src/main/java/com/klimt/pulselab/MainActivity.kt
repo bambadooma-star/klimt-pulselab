@@ -2332,8 +2332,8 @@ class MainActivity : Activity() {
                 pCard.addView(r)
 
                 pCard.addView(TextView(this).apply {
-                    text = String.format(Locale.US, "נמוך %.1f  ·  רגיל %.1f  ·  גבוה %.1f  (SD ±%.1f)", activeStats.lowAvg, activeStats.normalAvg, activeStats.highAvg, activeStats.stdBpm)
-                    textSize = 11.5f
+                    text = String.format(Locale.US, "נמוך %.1f · רגיל %.1f · גבוה %.1f · \u2066SD ±%.1f\u2069", activeStats.lowAvg, activeStats.normalAvg, activeStats.highAvg, activeStats.stdBpm)
+                    textSize = 10.5f
                     typeface = monoTypeface
                     setTextColor(0xFFDCE4F0.toInt())
                     setPadding(0, dp(2), 0, dp(4))
