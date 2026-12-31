@@ -7,6 +7,10 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -59,6 +63,7 @@ class MainActivity : Activity() {
         private const val KEY_PROFILE = "user_profile_json"
         private const val KEY_AUTO_UPDATE = "auto_update_check"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
+        private const val KEY_PREFERRED_LENS = "preferred_lens_id"
         private const val UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
         private const val SESSION_CLEAN_TARGET_SEC = 20f
         private const val MAX_HISTORY = 100
@@ -80,7 +85,38 @@ class MainActivity : Activity() {
     private var historyFilter: HistoryFilter = HistoryFilter.ALL
     private var isPaused = false
     private var hapticEnabled = true
+    private var preferredLensId: String = "3"
     private var profile: UserProfile = UserProfile()
+
+    // Session-only hand-motion detector (zero idle battery)
+    private var sensorManager: SensorManager? = null
+    private var motionSensorRegistered = false
+    private var usingRawAccel = false
+    private var gravX = 0f; private var gravY = 0f; private var gravZ = 0f
+    @Volatile private var handMovingUntilMs = 0L
+
+    private val motionListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val mag: Float
+            if (usingRawAccel) {
+                val alpha = 0.8f
+                gravX = alpha * gravX + (1f - alpha) * e.values[0]
+                gravY = alpha * gravY + (1f - alpha) * e.values[1]
+                gravZ = alpha * gravZ + (1f - alpha) * e.values[2]
+                val lx = e.values[0] - gravX
+                val ly = e.values[1] - gravY
+                val lz = e.values[2] - gravZ
+                mag = kotlin.math.sqrt(lx * lx + ly * ly + lz * lz)
+            } else {
+                val x = e.values[0]; val y = e.values[1]; val z = e.values[2]
+                mag = kotlin.math.sqrt(x * x + y * y + z * z)
+            }
+            if (mag > 0.55f) {
+                handMovingUntilMs = SystemClock.elapsedRealtime() + 900L
+            }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
 
     private var lastUiUpdateMs = 0L
     private var lastAnalyzeMs = 0L
@@ -192,14 +228,17 @@ class MainActivity : Activity() {
     private lateinit var bpmText: TextView
     private lateinit var statusDetailText: TextView
     private lateinit var heartPreview: HeartPreviewView
+    private lateinit var resultHeartPreview: HeartPreviewView
     private lateinit var progressTrack: FrameLayout
     private lateinit var progressFill: View
     private lateinit var qualityValue: TextView
     private lateinit var samplesValue: TextView
     private lateinit var fpsValue: TextView
     private lateinit var waveformView: WaveformView
+    private lateinit var dayPartBadge: TextView
     private lateinit var activityRow: LinearLayout
     private lateinit var tagRow: LinearLayout
+    private lateinit var profileLensRow: LinearLayout
     private lateinit var primarySessionBtn: TextView
     private lateinit var cancelSessionBtn: TextView
     private lateinit var hapticBtn: TextView
@@ -261,15 +300,19 @@ class MainActivity : Activity() {
         )
 
         lenses = cameraEngine.discoverBackLenses()
-        selectedLens = lenses.firstOrNull { it.id == "3" }
+        selectedLens = lenses.firstOrNull { it.id == preferredLensId }
+            ?: lenses.firstOrNull { it.id == "3" }
             ?: lenses.firstOrNull { it.focalLengthMm in 3.5f..10f }
             ?: lenses.firstOrNull()
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
 
         setContentView(buildUi())
         refreshTabs()
+        refreshDayPartBadge()
         refreshActivityChips()
         refreshManualActivityChips()
         refreshTagChips()
+        refreshProfileLensChips()
         refreshControlButtons()
         refreshProfileTab()
         refreshInsightsTab()
@@ -285,12 +328,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        refreshDayPartBadge()
         if (!isPaused && activeTab == AppTab.MEASURE && hasCameraPermission() && selectedLens != null && !cameraEngine.isRunning) {
             startActiveLens()
         }
     }
 
     override fun onPause() {
+        stopMotionSensor()
         manualHandler.removeCallbacks(manualTickRunnable)
         if (manualRunning) manualRunning = false
         if (sessionActive) cancelSession(silent = true)
@@ -300,6 +345,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopMotionSensor()
         manualHandler.removeCallbacks(manualTickRunnable)
         if (sessionActive) cancelSession(silent = true)
         closeDiagWriter()
@@ -352,6 +398,8 @@ class MainActivity : Activity() {
         processor.reset()
         cameraEngine.setSessionForceTorch(force = true, turnOffImmediately = false)
         cameraEngine.triggerRecalibrate()
+        startMotionSensor()
+        refreshDayPartBadge()
 
         synchronized(sessionLock) {
             sessionBpmSamples.clear()
@@ -374,6 +422,7 @@ class MainActivity : Activity() {
     }
 
     private fun cancelSession(silent: Boolean = false) {
+        stopMotionSensor()
         synchronized(sessionLock) {
             sessionActive = false
             sessionFileName = null
@@ -414,6 +463,7 @@ class MainActivity : Activity() {
         }
 
         // Immediately turn torch OFF in AUTO mode when session finishes (with cooldown so finger resting doesn't re-ignite!)
+        stopMotionSensor()
         cameraEngine.setSessionForceTorch(force = false, turnOffImmediately = true)
         flushDiagWriter()
 
@@ -600,14 +650,16 @@ class MainActivity : Activity() {
             metrics.lastRrMs, metrics.piPct, metrics.driftRatio, metrics.dcVarPct, now
         )
 
+        val handMoving = SystemClock.elapsedRealtime() < handMovingUntilMs
         var shouldFinish = false
         val cleanSecSnap: Float
         val sampleCountSnap: Int
         synchronized(sessionLock) {
             if (sessionActive) {
                 sessionChannelUsed = metrics.activeChannelLabel
-                // Strict accuracy gate: only collect samples when brightness, lock, PI%, drift, and SNR are all clean
-                val strictlyAcceptable = metrics.isStrictClean &&
+                // Strict accuracy gate: only collect samples when hand is still & brightness/lock/PI/P2R/SNR are clean
+                val strictlyAcceptable = !handMoving &&
+                    metrics.isStrictClean &&
                     metrics.bpm != null &&
                     (metrics.state == SignalState.MEASURING || metrics.state == SignalState.LOCKED_GOOD)
                 if (strictlyAcceptable) {
@@ -638,6 +690,15 @@ class MainActivity : Activity() {
     private fun renderMetrics(m: PpgMetrics, cleanSecSnap: Float, sampleCountSnap: Int) {
         if (lastResult != null && !sessionActive) {
             waveformView.updateData(m.waveform, m.peakIndices, m.state == SignalState.LOCKED_GOOD || m.state == SignalState.MEASURING)
+            if (::resultHeartPreview.isInitialized) {
+                resultHeartPreview.updatePreview(
+                    pixels = lastPreviewPixels,
+                    pw = lastPreviewW,
+                    ph = lastPreviewH,
+                    stateColor = m.state.colorHex,
+                    activeLensShort = "L${selectedLens?.id ?: "?"}"
+                )
+            }
             return
         }
 
@@ -647,22 +708,29 @@ class MainActivity : Activity() {
             m.stabilityProgress
         }
 
+        val handMoving = sessionActive && SystemClock.elapsedRealtime() < handMovingUntilMs
         if (sessionActive) {
             val remaining = (SESSION_CLEAN_TARGET_SEC - cleanSecSnap).toInt().coerceAtLeast(1)
-            when (m.state) {
-                SignalState.NO_FINGER -> {
+            when {
+                handMoving -> {
+                    stateLine.text = "היד זזה — השהה איסוף (${String.format(Locale.US, "%.0f/%.0f", cleanSecSnap, SESSION_CLEAN_TARGET_SEC)} שנ׳)"
+                    stateLine.setTextColor(0xFFF5B041.toInt())
+                    (stateDot.background as? GradientDrawable)?.setColor(0xFFF5B041.toInt())
+                    statusDetailText.text = "השען את היד על משטח יציב ואל תזוז"
+                }
+                m.state == SignalState.NO_FINGER -> {
                     stateLine.text = "סשן ממתין לאצבע"
                     stateLine.setTextColor(0xFF94A3B8.toInt())
                     (stateDot.background as? GradientDrawable)?.setColor(0xFF94A3B8.toInt())
                     statusDetailText.text = "הנח בעדינות את האצבע על העדשה והפלאש"
                 }
-                SignalState.CALIBRATING, SignalState.CLIPPING -> {
+                m.state == SignalState.CALIBRATING || m.state == SignalState.CLIPPING -> {
                     stateLine.text = "מכייל ומייצב לפני איסוף..."
                     stateLine.setTextColor(0xFFF5B041.toInt())
                     (stateDot.background as? GradientDrawable)?.setColor(0xFFF5B041.toInt())
                     statusDetailText.text = m.statusDetail
                 }
-                SignalState.POOR_SIGNAL -> {
+                m.state == SignalState.POOR_SIGNAL -> {
                     stateLine.text = "מחכה לאות יציב (${String.format(Locale.US, "%.0f/%.0f", cleanSecSnap, SESSION_CLEAN_TARGET_SEC)} שנ׳)"
                     stateLine.setTextColor(0xFFF5B041.toInt())
                     (stateDot.background as? GradientDrawable)?.setColor(0xFFF5B041.toInt())
@@ -678,7 +746,7 @@ class MainActivity : Activity() {
                         stateLine.text = "אוסף דוגמאות נקיות · ~${remaining} שנ׳"
                         stateLine.setTextColor(0xFF18D48F.toInt())
                         (stateDot.background as? GradientDrawable)?.setColor(0xFF18D48F.toInt())
-                        statusDetailText.text = "נאספו $sampleCountSnap דוגמאות · SNR ${String.format(Locale.US, "%.1f", m.snrDb)} dB · P2R ${String.format(Locale.US, "%.1f", m.p2rDb)} dB"
+                        statusDetailText.text = "מעולה — אל תזוז · $sampleCountSnap דוגמאות · SNR ${String.format(Locale.US, "%.1f", m.snrDb)} dB"
                     }
                 }
             }
@@ -725,7 +793,7 @@ class MainActivity : Activity() {
             pixels = lastPreviewPixels,
             pw = lastPreviewW,
             ph = lastPreviewH,
-            stateColor = m.state.colorHex,
+            stateColor = if (handMoving) 0xFFF5B041.toInt() else m.state.colorHex,
             activeLensShort = selectedLens?.let { "L${it.id}" } ?: ""
         )
 
@@ -1085,7 +1153,17 @@ class MainActivity : Activity() {
         badgeWrap.addView(resProfileBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginStart = dp(6)
         })
-        resultCard.addView(badgeWrap)
+        val resTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        resTopRow.addView(badgeWrap, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        resultHeartPreview = HeartPreviewView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(52))
+            setOnClickListener { showGuideDialog() }
+        }
+        resTopRow.addView(resultHeartPreview)
+        resultCard.addView(resTopRow)
 
         resFinalBpm = TextView(this).apply {
             text = "--"
@@ -1228,8 +1306,16 @@ class MainActivity : Activity() {
         waveCard.addView(waveformView)
         col.addView(waveCard, cardParams(8))
 
-        // Clean Primary Controls Card (no lens/flash/advanced clutter)
+        // Clean Primary Controls Card: Auto Time-of-Day + Activity (No/Yes) + Meal (Before/After) + Start
         val ctrlCard = cardContainer().apply { setPadding(dp(12), dp(10), dp(12), dp(10)) }
+        dayPartBadge = TextView(this).apply {
+            text = "זמן (אוטומטי): ${DayPart.fromTimestamp(System.currentTimeMillis()).label}"
+            textSize = 11f
+            setTextColor(0xFF8B98AD.toInt())
+            setPadding(0, 0, 0, dp(7))
+        }
+        ctrlCard.addView(dayPartBadge)
+
         activityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(7))
@@ -1397,12 +1483,12 @@ class MainActivity : Activity() {
 
     private fun refreshManualActivityChips() {
         manualActivityRow.removeAllViews()
-        val acts = listOf(ActivityContext.REST, ActivityContext.POST_ACTIVITY)
-        acts.forEachIndexed { idx, act ->
+        val acts = listOf(ActivityContext.REST to "פעילות: לא (מנוחה)", ActivityContext.POST_ACTIVITY to "פעילות: כן")
+        acts.forEachIndexed { idx, (act, lbl) ->
             val sel = act == selectedActivity
             val accent = if (act == ActivityContext.REST) 0xFF18D48F.toInt() else 0xFF38BDF8.toInt()
             val chip = TextView(this).apply {
-                text = act.label
+                text = lbl
                 textSize = 11.5f
                 gravity = Gravity.CENTER
                 setPadding(dp(6), dp(6), dp(6), dp(6))
@@ -1745,6 +1831,13 @@ class MainActivity : Activity() {
         }
         updateBtnRow.addView(autoUpdateChip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         updateCard.addView(updateBtnRow)
+
+        updateCard.addView(sectionLabel("עדשת מדידה (L3 רחבה ★ מומלצת)").apply { setPadding(0, dp(10), 0, dp(4)) })
+        profileLensRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        updateCard.addView(profileLensRow)
+
         hapticBtn = actionButton("רטט: פעיל") {
             hapticEnabled = !hapticEnabled
             refreshControlButtons()
@@ -1831,17 +1924,23 @@ class MainActivity : Activity() {
         profileTabView.visibility = if (activeTab == AppTab.PROFILE) View.VISIBLE else View.GONE
     }
 
+    private fun refreshDayPartBadge() {
+        if (!::dayPartBadge.isInitialized) return
+        val dpNow = DayPart.fromTimestamp(System.currentTimeMillis())
+        dayPartBadge.text = "זמן (אוטומטי): ${dpNow.label} (${dpNow.rangeLabel})"
+    }
+
     private fun refreshActivityChips() {
         activityRow.removeAllViews()
-        val acts = listOf(ActivityContext.REST, ActivityContext.POST_ACTIVITY)
-        acts.forEachIndexed { idx, act ->
+        val acts = listOf(ActivityContext.REST to "פעילות: לא (מנוחה)", ActivityContext.POST_ACTIVITY to "פעילות: כן")
+        acts.forEachIndexed { idx, (act, lbl) ->
             val sel = act == selectedActivity
             val accent = if (act == ActivityContext.REST) 0xFF18D48F.toInt() else 0xFF38BDF8.toInt()
             val chip = TextView(this).apply {
-                text = act.label
+                text = lbl
                 textSize = 11.5f
                 gravity = Gravity.CENTER
-                setPadding(dp(6), dp(6), dp(6), dp(6))
+                setPadding(dp(6), dp(7), dp(6), dp(7))
                 setTextColor(if (sel) 0xFF06080D.toInt() else 0xFFCBD5E1.toInt())
                 background = pillBg(if (sel) accent else 0xFF151C28.toInt(), if (sel) accent else 0xFF283448.toInt(), radius = 8f)
                 setOnClickListener {
@@ -1857,32 +1956,101 @@ class MainActivity : Activity() {
     }
 
     private fun refreshTagChips() {
+        val isPostMeal = ContextTag.POST_MEAL in selectedTags
+        val isCaffeine = ContextTag.CAFFEINE in selectedTags
         listOf(tagRow, manualTagRow).forEach { row ->
             row.removeAllViews()
-            val all = ContextTag.values()
-            all.forEachIndexed { idx, tag ->
-                val sel = tag in selectedTags
+            val opts = listOf(
+                Triple("לפני אוכל", !isPostMeal, 0xFF18D48F.toInt()) to {
+                    selectedTags.remove(ContextTag.POST_MEAL)
+                    refreshTagChips()
+                },
+                Triple("אחרי אוכל", isPostMeal, 0xFFF5B041.toInt()) to {
+                    selectedTags.add(ContextTag.POST_MEAL)
+                    refreshTagChips()
+                },
+                Triple("אחרי קפאין", isCaffeine, 0xFF38BDF8.toInt()) to {
+                    if (isCaffeine) selectedTags.remove(ContextTag.CAFFEINE) else selectedTags.add(ContextTag.CAFFEINE)
+                    refreshTagChips()
+                }
+            )
+            opts.forEachIndexed { idx, (spec, click) ->
+                val (lbl, sel, accent) = spec
                 val chip = TextView(this).apply {
-                    text = tag.label
-                    textSize = 10f
+                    text = lbl
+                    textSize = 11.5f
                     gravity = Gravity.CENTER
-                    setPadding(dp(3), dp(5), dp(3), dp(5))
-                    setTextColor(if (sel) 0xFF06080D.toInt() else 0xFF94A3B8.toInt())
+                    setPadding(dp(5), dp(7), dp(5), dp(7))
+                    setTextColor(if (sel) 0xFF06080D.toInt() else 0xFFCBD5E1.toInt())
                     background = pillBg(
-                        if (sel) 0xFF38BDF8.toInt() else 0xFF121823.toInt(),
-                        if (sel) 0xFF38BDF8.toInt() else 0xFF253042.toInt(),
-                        radius = 7f
+                        if (sel) accent else 0xFF151C28.toInt(),
+                        if (sel) accent else 0xFF283448.toInt(),
+                        radius = 8f
                     )
-                    setOnClickListener {
-                        if (tag in selectedTags) selectedTags.remove(tag) else selectedTags.add(tag)
-                        refreshTagChips()
-                    }
+                    setOnClickListener { click() }
                 }
                 val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                if (idx < all.lastIndex) lp.marginEnd = dp(4)
+                if (idx < opts.lastIndex) lp.marginEnd = dp(6)
                 row.addView(chip, lp)
             }
         }
+    }
+
+    private fun refreshProfileLensChips() {
+        if (!::profileLensRow.isInitialized) return
+        profileLensRow.removeAllViews()
+        val choices = lenses.filter { it.id == "3" || it.id == "2" }.ifEmpty { lenses.take(2) }
+        choices.forEachIndexed { idx, lens ->
+            val sel = lens.id == selectedLens?.id
+            val lbl = when (lens.id) {
+                "3" -> "L3 · רחבה ★ (מומלצת)"
+                "2" -> "L2 · ראשית (30fps)"
+                else -> "${lens.displayName} (L${lens.id})"
+            }
+            val chip = TextView(this).apply {
+                text = lbl
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                setTextColor(if (sel) 0xFF06080D.toInt() else 0xFFCBD5E1.toInt())
+                background = pillBg(if (sel) 0xFF18D48F.toInt() else 0xFF151C28.toInt(), if (sel) 0xFF18D48F.toInt() else 0xFF283448.toInt(), radius = 9f)
+                setOnClickListener {
+                    if (selectedLens?.id != lens.id) {
+                        if (sessionActive) cancelSession(silent = true)
+                        closeDiagWriter()
+                        selectedLens = lens
+                        preferredLensId = lens.id
+                        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                            .putString(KEY_PREFERRED_LENS, lens.id).apply()
+                        hwBadge.text = "v$appVersionName · ${Build.DEVICE} · L${lens.id}"
+                        refreshProfileLensChips()
+                        Toast.makeText(this@MainActivity, "עדשה הוחלפה ל-L${lens.id}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            if (idx < choices.lastIndex) lp.marginEnd = dp(6)
+            profileLensRow.addView(chip, lp)
+        }
+    }
+
+    private fun startMotionSensor() {
+        if (motionSensorRegistered) return
+        val sm = sensorManager ?: return
+        val linear = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        val sensor = linear ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        usingRawAccel = (linear == null)
+        gravX = 0f; gravY = 0f; gravZ = 0f
+        handMovingUntilMs = 0L
+        sm.registerListener(motionListener, sensor, SensorManager.SENSOR_DELAY_UI)
+        motionSensorRegistered = true
+    }
+
+    private fun stopMotionSensor() {
+        if (!motionSensorRegistered) return
+        try { sensorManager?.unregisterListener(motionListener) } catch (_: Exception) {}
+        motionSensorRegistered = false
+        handMovingUntilMs = 0L
     }
 
     private fun refreshControlButtons() {
@@ -2378,6 +2546,7 @@ class MainActivity : Activity() {
         val sp = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         autoUpdateCheck = sp.getBoolean(KEY_AUTO_UPDATE, true)
         lastUpdateCheckMs = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
+        preferredLensId = sp.getString(KEY_PREFERRED_LENS, "3") ?: "3"
         val pRaw = sp.getString(KEY_PROFILE, null)
         if (pRaw != null) {
             try {
