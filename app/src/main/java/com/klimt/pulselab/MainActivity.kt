@@ -80,7 +80,6 @@ class MainActivity : Activity() {
     private var historyFilter: HistoryFilter = HistoryFilter.ALL
     private var isPaused = false
     private var hapticEnabled = true
-    private var showAdvanced = false
     private var profile: UserProfile = UserProfile()
 
     private var lastUiUpdateMs = 0L
@@ -201,23 +200,9 @@ class MainActivity : Activity() {
     private lateinit var waveformView: WaveformView
     private lateinit var activityRow: LinearLayout
     private lateinit var tagRow: LinearLayout
-    private lateinit var lensRow: LinearLayout
-    private lateinit var flashRow: LinearLayout
     private lateinit var primarySessionBtn: TextView
     private lateinit var cancelSessionBtn: TextView
-    private lateinit var advancedToggleBtn: TextView
-
-    // Advanced panel
-    private lateinit var advancedContainer: LinearLayout
-    private lateinit var fftRrValue: TextView
-    private lateinit var activeChValue: TextView
-    private lateinit var spectrumView: SpectrumView
-    private lateinit var channelRow: LinearLayout
-    private lateinit var modeToggleBtn: TextView
-    private lateinit var recalibBtn: TextView
-    private lateinit var pauseBtn: TextView
     private lateinit var hapticBtn: TextView
-    private lateinit var telemetryText: TextView
 
     // Insights tab views
     private lateinit var insightsFilterRow: LinearLayout
@@ -285,9 +270,6 @@ class MainActivity : Activity() {
         refreshActivityChips()
         refreshManualActivityChips()
         refreshTagChips()
-        refreshLensChips()
-        refreshFlashChips()
-        refreshChannelChips()
         refreshControlButtons()
         refreshProfileTab()
         refreshInsightsTab()
@@ -354,10 +336,8 @@ class MainActivity : Activity() {
     }
 
     private fun startSession() {
-        if (cameraEngine.flashMode == FlashMode.OFF) {
+        if (cameraEngine.flashMode != FlashMode.SESSION) {
             cameraEngine.setFlashMode(FlashMode.SESSION)
-            refreshFlashChips()
-            Toast.makeText(this, "הפלאש הועבר ל\"בסשן\" וייכבה מיד בסיום", Toast.LENGTH_SHORT).show()
         }
         if (isPaused) {
             isPaused = false
@@ -766,30 +746,13 @@ class MainActivity : Activity() {
             }
         )
         samplesValue.text = if (sessionActive) "$sampleCountSnap" else String.format(Locale.US, "%.1f%%", m.piPct)
-        fpsValue.text = String.format(Locale.US, "%.0f fps", m.fpsMeasured)
+        fpsValue.text = if (sessionActive) {
+            String.format(Locale.US, "%.0f/%.0fש׳", cleanSecSnap, SESSION_CLEAN_TARGET_SEC)
+        } else if (m.snrDb > -14f) {
+            String.format(Locale.US, "%.1f dB", m.snrDb)
+        } else "--"
 
         waveformView.updateData(m.waveform, m.peakIndices, m.state == SignalState.LOCKED_GOOD || m.state == SignalState.MEASURING)
-
-        fftRrValue.text = when {
-            m.fftBpm != null && m.rrBpm != null -> String.format(Locale.US, "%.0f / %.0f", m.fftBpm, m.rrBpm)
-            m.fftBpm != null -> String.format(Locale.US, "%.0f / --", m.fftBpm)
-            else -> "-- / --"
-        }
-        activeChValue.text = m.activeChannelLabel
-        spectrumView.updateData(m.spectrumBpm, m.spectrumMag, m.fftBpm, m.state == SignalState.LOCKED_GOOD || m.state == SignalState.MEASURING)
-
-        val lockTag = if (m.manualLocked) "LOCKED" else "CAL"
-        val torchTag = if (cameraEngine.isTorchCurrentlyOn) "LED:ON" else "LED:OFF"
-        val rmssdStr = m.rmssdMs?.let { String.format(Locale.US, "%.0fms", it) } ?: "--"
-        val rrStr = m.lastRrMs?.let { String.format(Locale.US, "%.0fms", it) } ?: "--"
-        val snrStr = if (m.snrDb > -14f) String.format(Locale.US, "%.1fdB", m.snrDb) else "--"
-        telemetryText.text = String.format(
-            Locale.US,
-            "%s | %s | Exp %.1fms | ISO %d | SNR %s\nR %.0f · G %.0f · B %.0f | Clip %.1f%% | RR %s | RMSSD %s",
-            lockTag, torchTag, m.exposureMs, m.iso, snrStr,
-            m.rMean, m.gMean, m.bMean, m.clipPct,
-            rrStr, rmssdStr
-        )
 
         if (sessionActive) {
             primarySessionBtn.text = if (sampleCountSnap >= 28) {
@@ -959,28 +922,24 @@ class MainActivity : Activity() {
             PulseLab v$appVersionName (Xiaomi 15T Pro · klimt)
 
             איך מודדים נכון (3 שלבים)
-            1. בחר "ללא פעילות" או "אחרי פעילות", והנח אצבע בעדינות על העדשה (L3 ★ הכי קרובה לפלאש) כך שתכסה גם את העדשה וגם את הפלאש.
-            2. במצב פלאש "אוטומטי" האור נדלק לבד עם כיסוי האצבע או תחילת סשן, ונכבה מיד בסיום סשן או 3 שנ׳ אחרי הרמת האצבע.
-            3. החזק יציב 20 שניות נטו של אות נקי לקבלת המספר הסופי.
+            1. בחר "ללא פעילות" או "אחרי פעילות" (ואפשר לסמן תגית הקשר כמו "בקימה" או "קפאין").
+            2. הנח את כרית האצבע בעדינות על העדשה הרחבה (L3) והפלאש כך שיכוסו לגמרי בלי ללחוץ חזק.
+            3. לחץ "התחל סשן" — הפלאש נדלק אוטומטית למדידה ונכבה מיד בסיום. החזק יציב 20 שניות נטו לקבלת המספר הסופי.
 
             לשוניות האפליקציה
-            • מדידה: הלב החי, הגל, בחירת עדשה/פלאש והרצת סשן.
-            • ידני: ספירת דופק ידנית עם טיימר 30 שנ׳ (×2) להשוואה אמיתית מול המצלמה.
-            • תובנות: ממוצע נמוך / רגיל / גבוה על כל ההיסטוריה, לפי בוקר / צהריים / ערב / לילה, ופיצול לללא פעילות מול אחרי פעילות.
-            • היסטוריה: כל הסשנים (לחץ לפרטים מלאים, שינוי תגית פעילות או מחיקה).
-            • פרופיל: גיל, מין, רמת כושר ודופק מנוחה אישי — לחישוב טווח תקין וזיהוי חריגות.
+            • מדידה: הלב החי, הגל והרצת סשן (משתמש אוטומטית ב-L3 ובערוץ האדום הנקי ביותר).
+            • ידני: ספירת דופק ידנית עם טיימר 30 שנ׳ (×2) לבדיקת דיוק אמיתית מול המצלמה.
+            • תובנות: ממוצע נמוך / רגיל / גבוה, פילוח לפי שעות היום, מגמת 7/30 יום והשפעת תגיות.
+            • היסטוריה: כל הסשנים השמורים, ייצוא דוח, עריכת תגית פעילות ומחיקה.
+            • פרופיל: נתונים אישיים לחישוב טווח תקין, הגדרת רטט ועדכוני אפליקציה מ-GitHub.
 
             מילון קצר
             • BPM: פעימות לדקה (דופק).
             • ממוצע נמוך / רגיל / גבוה: רבעון תחתון 25% / ממוצע קטום 80% (המספר הסופי) / רבעון עליון 25%.
-            • עקביות (SD / פיזור): כשמופיע "עקבי — אמין", הפיזור קטן והאות חזק.
-            • ערוץ צבע / AUTO: כל צבע מגיב מעט אחרת לזרימת הדם. אדום (R) הכי יציב; AUTO בוחר לבד את הכי נקי.
-            • ידני מול AE: AE משנה בהירות לבד ומעוות את הגל; ידני נועל בהירות קבועה כך שרק הדופק מזיז את הגל.
-            • SNR (dB): איכות האות מעל רעש. מעל 6 טוב; מעל 12 מעולה.
-            • PI%: עוצמת גל הדופק ביחס לאור הכללי.
-            • ● REC: מקליט אוטומטית CSV בכל פעם שהאצבע על העדשה.
+            • עקבי — אמין ✓: פיזור קטן ואיכות אות גבוהה.
+            • SNR (dB): חוזק אות הדופק מעל רעש (מעל 8 טוב, מעל 12 מעולה).
 
-            חשוב: זו לא אפליקציה רפואית.
+            חשוב: כלי מעקב אישי בלבד — אינו מכשיר רפואי.
         """.trimIndent()
         val msgView = TextView(this).apply {
             this.text = text
@@ -1255,8 +1214,8 @@ class MainActivity : Activity() {
 
         val metricsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         qualityValue = addMiniMetric(metricsRow, "איכות אות", "--", isLast = false)
-        samplesValue = addMiniMetric(metricsRow, "PI% / דוגמאות", "--", isLast = false)
-        fpsValue = addMiniMetric(metricsRow, "קצב", "--", isLast = true)
+        samplesValue = addMiniMetric(metricsRow, "דוגמאות", "--", isLast = false)
+        fpsValue = addMiniMetric(metricsRow, "זמן / SNR", "--", isLast = true)
         liveCard.addView(metricsRow)
         col.addView(liveCard, cardParams(4))
 
@@ -1269,43 +1228,19 @@ class MainActivity : Activity() {
         waveCard.addView(waveformView)
         col.addView(waveCard, cardParams(8))
 
-        // Primary Controls Card
-        val ctrlCard = cardContainer().apply { setPadding(dp(10), dp(9), dp(10), dp(9)) }
+        // Clean Primary Controls Card (no lens/flash/advanced clutter)
+        val ctrlCard = cardContainer().apply { setPadding(dp(12), dp(10), dp(12), dp(10)) }
         activityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, 0, 0, dp(7))
         }
         ctrlCard.addView(activityRow)
 
         tagRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(7))
+            setPadding(0, 0, 0, dp(10))
         }
         ctrlCard.addView(tagRow)
-
-        lensRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(7))
-        }
-        ctrlCard.addView(lensRow)
-
-        val flashWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
-        }
-        flashWrap.addView(TextView(this).apply {
-            text = "פלאש:"
-            textSize = 11.5f
-            setTextColor(0xFF8B98AD.toInt())
-            setPaddingRelative(0, 0, dp(8), 0)
-        })
-        flashRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        flashWrap.addView(flashRow)
-        ctrlCard.addView(flashWrap)
 
         val actRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         primarySessionBtn = actionButton("התחל סשן (20ש׳)") {
@@ -1317,98 +1252,19 @@ class MainActivity : Activity() {
             } else {
                 Toast.makeText(this, "צריך עוד מעט אות נקי ($countSnap/28)", Toast.LENGTH_SHORT).show()
             }
+        }.apply {
+            textSize = 14f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
         }
-        cancelSessionBtn = actionButton("בטל") { cancelSession() }
-        advancedToggleBtn = actionButton("מתקדם ▾") {
-            showAdvanced = !showAdvanced
-            advancedContainer.visibility = if (showAdvanced) View.VISIBLE else View.GONE
-            refreshControlButtons()
+        cancelSessionBtn = actionButton("בטל") { cancelSession() }.apply {
+            textSize = 13f
+            setPadding(dp(10), dp(11), dp(10), dp(11))
         }
-        actRow.addView(primarySessionBtn, btnParams(1.55f, 6))
-        actRow.addView(cancelSessionBtn, btnParams(0.6f, 6))
-        actRow.addView(advancedToggleBtn, btnParams(0.8f, 0))
+        actRow.addView(primarySessionBtn, btnParams(1.8f, 6))
+        actRow.addView(cancelSessionBtn, btnParams(0.65f, 0))
         ctrlCard.addView(actRow)
         col.addView(ctrlCard, cardParams(8))
 
-        // Collapsible Advanced Lab Panel
-        advancedContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        val specCard = cardContainer().apply { setPadding(dp(10), dp(9), dp(10), dp(9)) }
-        specCard.addView(sectionLabel("ספקטרום FFT (47–201 BPM)"))
-        spectrumView = SpectrumView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(82))
-        }
-        specCard.addView(spectrumView)
-        val advTiles = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        fftRrValue = addMiniMetric(advTiles, "FFT / RR", "-- / --", isLast = false)
-        activeChValue = addMiniMetric(advTiles, "ערוץ פעיל", "AUTO", isLast = true)
-        specCard.addView(advTiles)
-        advancedContainer.addView(specCard, cardParams(8))
-
-        val tuneCard = cardContainer().apply { setPadding(dp(10), dp(10), dp(10), dp(10)) }
-        tuneCard.addView(sectionLabel("ערוץ צבע (מומלץ: AUTO)"))
-        channelRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(2), 0, dp(8))
-        }
-        tuneCard.addView(channelRow)
-
-        val advRow1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(6))
-        }
-        modeToggleBtn = actionButton("מצב: ידני") {
-            if (sessionActive) {
-                cancelSession(silent = true)
-                Toast.makeText(this, "הסשן אופס עקב שינוי מצב חשיפה", Toast.LENGTH_SHORT).show()
-            }
-            cameraEngine.setManualMode(!cameraEngine.manualModeEnabled)
-            processor.reset()
-            refreshControlButtons()
-        }
-        recalibBtn = actionButton("כייל חשיפה") {
-            cameraEngine.triggerRecalibrate()
-            processor.reset()
-        }
-        pauseBtn = actionButton("השהה") {
-            isPaused = !isPaused
-            if (isPaused) {
-                if (sessionActive) cancelSession(silent = true)
-                cameraEngine.stop()
-            } else startActiveLens()
-            refreshControlButtons()
-        }
-        hapticBtn = actionButton("רטט: פעיל") {
-            hapticEnabled = !hapticEnabled
-            refreshControlButtons()
-        }
-        advRow1.addView(modeToggleBtn, btnParams(1f, 5))
-        advRow1.addView(recalibBtn, btnParams(1f, 5))
-        advRow1.addView(pauseBtn, btnParams(0.8f, 5))
-        advRow1.addView(hapticBtn, btnParams(0.95f, 0))
-        tuneCard.addView(advRow1)
-        advancedContainer.addView(tuneCard, cardParams(8))
-
-        val teleCard = cardContainer().apply { setPadding(dp(10), dp(8), dp(10), dp(8)) }
-        teleCard.addView(sectionLabel("טלמטריית חיישן"))
-        telemetryText = TextView(this).apply {
-            text = "CAL | Exp -- | ISO --"
-            textSize = 11f
-            typeface = monoTypeface
-            setTextColor(0xFFBAC7DA.toInt())
-            textDirection = View.TEXT_DIRECTION_LTR
-            gravity = Gravity.START
-            setLineSpacing(dp(2).toFloat(), 1f)
-        }
-        teleCard.addView(telemetryText)
-        advancedContainer.addView(teleCard, cardParams(8))
-
-        col.addView(advancedContainer)
         return col
     }
 
@@ -1889,6 +1745,17 @@ class MainActivity : Activity() {
         }
         updateBtnRow.addView(autoUpdateChip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         updateCard.addView(updateBtnRow)
+        hapticBtn = actionButton("רטט: פעיל") {
+            hapticEnabled = !hapticEnabled
+            refreshControlButtons()
+        }.apply {
+            textSize = 11.5f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        updateCard.addView(hapticBtn)
         refreshAutoUpdateChip()
         col.addView(updateCard, cardParams(8))
 
@@ -2018,115 +1885,23 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshLensChips() {
-        lensRow.removeAllViews()
-        lenses.forEachIndexed { idx, lens ->
-            val selected = lens.id == selectedLens?.id
-            val star = if (lens.id == "3") " ★" else ""
-            val chip = TextView(this).apply {
-                text = String.format(Locale.US, "%s%s\n%.1fmm f/%.1f", lens.displayName, star, lens.focalLengthMm, lens.aperture)
-                textSize = 10.5f
-                gravity = Gravity.CENTER
-                setPadding(dp(5), dp(6), dp(5), dp(6))
-                setTextColor(if (selected) 0xFF06080D.toInt() else 0xFFCBD5E1.toInt())
-                background = pillBg(if (selected) 0xFF18D48F.toInt() else 0xFF151C28.toInt(), if (selected) 0xFF18D48F.toInt() else 0xFF283448.toInt(), radius = 9f)
-                setOnClickListener {
-                    if (selectedLens?.id != lens.id) {
-                        if (sessionActive) cancelSession(silent = true)
-                        closeDiagWriter()
-                        selectedLens = lens
-                        isPaused = false
-                        refreshLensChips()
-                        refreshControlButtons()
-                        if (hasCameraPermission()) startActiveLens()
-                    }
-                }
-            }
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            if (idx < lenses.lastIndex) lp.marginEnd = dp(6)
-            lensRow.addView(chip, lp)
-        }
-    }
-
-    private fun refreshFlashChips() {
-        flashRow.removeAllViews()
-        val modes = listOf(FlashMode.OFF, FlashMode.SESSION, FlashMode.AUTO, FlashMode.ON)
-        modes.forEachIndexed { idx, mode ->
-            val selected = mode == cameraEngine.flashMode
-            val accent = when (mode) {
-                FlashMode.OFF -> 0xFF94A3B8.toInt()
-                FlashMode.SESSION -> 0xFF18D48F.toInt()
-                FlashMode.AUTO -> 0xFF38BDF8.toInt()
-                FlashMode.ON -> 0xFFF5B041.toInt()
-            }
-            val chip = TextView(this).apply {
-                text = mode.label
-                textSize = 11.5f
-                gravity = Gravity.CENTER
-                setPadding(dp(4), dp(6), dp(4), dp(6))
-                setTextColor(if (selected) 0xFF06080D.toInt() else 0xFFCBD5E1.toInt())
-                background = pillBg(if (selected) accent else 0xFF151C28.toInt(), if (selected) accent else 0xFF283448.toInt(), radius = 8f)
-                setOnClickListener {
-                    cameraEngine.setFlashMode(mode)
-                    refreshFlashChips()
-                }
-            }
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            if (idx < modes.lastIndex) lp.marginEnd = dp(6)
-            flashRow.addView(chip, lp)
-        }
-    }
-
-    private fun refreshChannelChips() {
-        channelRow.removeAllViews()
-        val channels = listOf(SignalChannel.AUTO, SignalChannel.RED, SignalChannel.GREEN, SignalChannel.RG_RATIO, SignalChannel.BLUE, SignalChannel.LUMA)
-        channels.forEachIndexed { idx, ch ->
-            val selected = ch == selectedChannel
-            val chip = TextView(this).apply {
-                text = ch.label
-                textSize = 10.5f
-                typeface = monoTypeface
-                gravity = Gravity.CENTER
-                setPadding(dp(3), dp(7), dp(3), dp(7))
-                setTextColor(if (selected) 0xFF06080D.toInt() else 0xFFCBD5E1.toInt())
-                background = pillBg(if (selected) 0xFF38BDF8.toInt() else 0xFF151C28.toInt(), if (selected) 0xFF38BDF8.toInt() else 0xFF283448.toInt(), radius = 8f)
-                setOnClickListener {
-                    if (sessionActive && ch != selectedChannel) {
-                        cancelSession(silent = true)
-                        Toast.makeText(this@MainActivity, "הסשן אופס עקב שינוי ערוץ צבע", Toast.LENGTH_SHORT).show()
-                    }
-                    selectedChannel = ch
-                    processor.reset()
-                    refreshChannelChips()
-                }
-            }
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            if (idx < channels.lastIndex) lp.marginEnd = dp(4)
-            channelRow.addView(chip, lp)
-        }
-    }
-
     private fun refreshControlButtons() {
         if (sessionActive) {
             primarySessionBtn.text = "מודד... (0/${SESSION_CLEAN_TARGET_SEC.toInt()}ש׳)"
             primarySessionBtn.setTextColor(0xFFEEF2F7.toInt())
-            primarySessionBtn.background = pillBg(0xFF13293A.toInt(), 0xFF38BDF8.toInt(), radius = 9f)
+            primarySessionBtn.background = pillBg(0xFF13293A.toInt(), 0xFF38BDF8.toInt(), radius = 10f)
             cancelSessionBtn.visibility = View.VISIBLE
         } else {
             primarySessionBtn.text = "התחל סשן (20ש׳)"
             primarySessionBtn.setTextColor(0xFF06080D.toInt())
-            primarySessionBtn.background = pillBg(0xFF18D48F.toInt(), 0xFF18D48F.toInt(), radius = 9f)
+            primarySessionBtn.background = pillBg(0xFF18D48F.toInt(), 0xFF18D48F.toInt(), radius = 10f)
             primarySessionBtn.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             cancelSessionBtn.visibility = View.GONE
         }
-        val manual = cameraEngine.manualModeEnabled
-        modeToggleBtn.text = if (manual) "מצב: ידני" else "מצב: AE"
-        modeToggleBtn.setTextColor(if (manual) 0xFF18D48F.toInt() else 0xFFF5B041.toInt())
-        advancedToggleBtn.text = if (showAdvanced) "מתקדם ▴" else "מתקדם ▾"
-        advancedToggleBtn.setTextColor(if (showAdvanced) 0xFF38BDF8.toInt() else 0xFFCBD5E1.toInt())
-        pauseBtn.text = if (isPaused) "המשך" else "השהה"
-        hapticBtn.text = if (hapticEnabled) "רטט: פעיל" else "רטט: כבוי"
-        hapticBtn.setTextColor(if (hapticEnabled) 0xFF18D48F.toInt() else 0xFF8B98AD.toInt())
+        if (::hapticBtn.isInitialized) {
+            hapticBtn.text = if (hapticEnabled) "רטט בפעימה וסיום: פעיל" else "רטט בפעימה וסיום: כבוי"
+            hapticBtn.setTextColor(if (hapticEnabled) 0xFF18D48F.toInt() else 0xFF8B98AD.toInt())
+        }
     }
 
     private fun refreshInsightsTab() {

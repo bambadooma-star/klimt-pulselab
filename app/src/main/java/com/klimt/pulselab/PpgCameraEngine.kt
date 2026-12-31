@@ -226,9 +226,9 @@ class PpgCameraEngine(
     private fun lensBaseline(lens: LensInfo?): Pair<Long, Int> {
         val maxExp = if (targetFpsRange.upper >= 60) MAX_EXP_60FPS_NS else MAX_EXP_30FPS_NS
         val (rawExp, rawIso) = when (lens?.id) {
-            "3" -> 24_000_000L to 520   // Ultra-wide: closest to flash (measured 19-24 dB @ ISO ~520)
-            "2" -> 15_500_000L to 1800  // Main wide 60fps (measured 17-22 dB @ ISO 1800-2400)
-            "4" -> 28_000_000L to 1800  // Telephoto (measured 27 dB @ 28ms / ISO 2400)
+            "3" -> 24_000_000L to 520   // Ultra-wide: closest to flash (measured 15-24 dB @ ISO ~520-1500)
+            "2" -> 28_000_000L to 1200  // Main wide at 30fps (2x more light than 60fps -> much lower ISO)
+            "4" -> 28_000_000L to 1800  // Telephoto fallback
             else -> DEFAULT_EXP_NS to DEFAULT_ISO
         }
         val minE = lens?.minExpNs ?: MIN_EXP_NS
@@ -914,9 +914,10 @@ class PpgCameraEngine(
 
     private fun pickBestFpsRange(chars: CameraCharacteristics): Range<Int> {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return Range(30, 30)
-        return ranges.firstOrNull { it.lower == 60 && it.upper == 60 }
-            ?: ranges.filter { it.upper == 60 }.maxByOrNull { it.lower }
-            ?: ranges.firstOrNull { it.lower == 30 && it.upper == 30 }
+        // Prefer fixed 30 fps (28ms exposure = ~2x more light and much lower ISO than 60 fps; 9x Nyquist for HR)
+        return ranges.firstOrNull { it.lower == 30 && it.upper == 30 }
+            ?: ranges.filter { it.upper == 30 }.maxByOrNull { it.lower }
+            ?: ranges.firstOrNull { it.lower == 60 && it.upper == 60 }
             ?: ranges.maxByOrNull { it.upper }
             ?: Range(30, 30)
     }
